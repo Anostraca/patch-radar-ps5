@@ -1,0 +1,17 @@
+{
+  "titleId": "PPSA99562",
+  "contentId": "UP9000-PPSA99562_00-PATCHRADAR000000",
+  "name": "Patch Radar",
+  "version": "01.000.000",
+  "render": {
+    "width": 2560,
+    "height": 1440
+  },
+  "surface": {
+    "width": 1920,
+    "height": 1080
+  },
+  "timeoutSeconds": 0,
+  "networking": true,
+  "filesystemAccess": "console"
+}

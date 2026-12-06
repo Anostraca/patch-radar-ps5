@@ -1,0 +1,1043 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Prepare or repair the ps5-react framework checkout used to build Patch Radar.
+# Idempotent: safe to run again at any time.
+set -euo pipefail
+
+T=${PATCH_RADAR_TOOLCHAIN:-$HOME/.cache/patch-radar}
+R=$T/ps5-react
+D=$R/.deps
+
+FRAMEWORK_URL=https://github.com/half144/ps5-react.git
+FRAMEWORK_REV=7ebb91f44707f7d5e5728bdc7e5bb0f177021e3b
+PLATFORM_URL=https://github.com/MyLuxy/overdrive-deps.git
+PLATFORM_BRANCH=ps5-homebrew-ui
+PLATFORM_REV=4bd942579dd981b3df9c740438489ca6a614ddc0
+OPENGL_NAME=ps5-opengl-sdk-1.0.0.tar.gz
+OPENGL_URL=https://github.com/MyLuxy/overdrive-deps/releases/download/ps5-opengl-v1.0.0/$OPENGL_NAME
+COMPILER_RT_BASE=https://apt.llvm.org/jammy/pool/main/l/llvm-toolchain-18
+BUILTINS_NAME=libclang_rt.builtins-x86_64.a
+PATCHED_FILES=(native/ps5/filesystem_access.cpp tools/test_filesystem_roots.cpp)
+
+die() { echo "setup-toolchain: $*" >&2; exit 1; }
+need() { command -v "$1" >/dev/null 2>&1 || die "missing host tool: $1"; }
+
+# Value of a dotted key in the framework's dependencies.lock.json.
+lock_value() {
+  node -e 'const [file, key] = process.argv.slice(1);
+    let v = JSON.parse(require("fs").readFileSync(file, "utf8"));
+    for (const k of key.split(".")) v = v[k];
+    process.stdout.write(String(v));' "$R/dependencies.lock.json" "$1"
+}
+
+sha256_of() { shasum -a 256 "$1" | cut -d' ' -f1; }
+
+# download <url> <target> <sha256>: fetch to a temporary name, check, then move in place.
+download() {
+  local url=$1 target=$2 expected=$3 tmp=$2.download
+  echo "downloading $(basename "$target")"
+  curl -fL --retry 2 -o "$tmp" "$url" || { rm -f "$tmp"; die "cannot fetch $target (from $url)"; }
+  local actual
+  actual=$(sha256_of "$tmp")
+  [ "$actual" = "$expected" ] || { rm -f "$tmp"; die "sha256 mismatch for $target: got $actual, expected $expected"; }
+  mv "$tmp" "$target"
+}
+
+need git
+need node
+need npm
+need curl
+
+mkdir -p "$T"
+
+# --- framework checkout ---------------------------------------------------------------
+# A fresh checkout is cloned and set to the pinned commit; an existing one is left as it is.
+if [ ! -d "$R" ]; then
+  git clone "$FRAMEWORK_URL" "$R" || die "cannot clone $FRAMEWORK_URL"
+  git -C "$R" checkout "$FRAMEWORK_REV" || die "cannot check out $FRAMEWORK_REV in $R"
+fi
+
+# --- seed .deps (build workarounds) ---------------------------------------------------
+# Each item is skipped when present, so this repairs an interrupted setup and is a no-op on a
+# complete checkout. The framework's build verifies the hashes again on every run.
+mkdir -p "$D"
+
+# The framework's pinned platform URL is not reachable; a mirror carries the same commit. The clone
+# is checked out at that commit, and the setup stops when the mirror does not have it.
+if [ ! -d "$D/platform" ]; then
+  rm -rf "$D/platform.tmp"
+  git clone --branch "$PLATFORM_BRANCH" "$PLATFORM_URL" "$D/platform.tmp" \
+    || die "cannot fetch $D/platform (from $PLATFORM_URL)"
+  git -C "$D/platform.tmp" checkout --detach "$PLATFORM_REV" \
+    || die "cannot fetch $D/platform (commit $PLATFORM_REV missing in $PLATFORM_URL)"
+  mv "$D/platform.tmp" "$D/platform"
+fi
+
+# The framework's own URL for this archive answers 404; a mirror release serves it. The download is
+# checked against the sha256 pinned in dependencies.lock.json, so other bytes stop the setup.
+if [ ! -f "$D/$OPENGL_NAME" ]; then
+  download "$OPENGL_URL" "$D/$OPENGL_NAME" "$(lock_value ps5OpenGL.sha256)"
+fi
+
+# Python 3.12 cannot open the .deb's data.tar.zst, so the library is extracted here. The .deb is
+# checked against the sha256 pinned in dependencies.lock.json before anything is extracted.
+if [ ! -f "$D/$BUILTINS_NAME" ]; then
+  need ar
+  need zstd
+  if [ ! -f "$D/compiler-rt-18.deb" ]; then
+    download "$COMPILER_RT_BASE/$(lock_value compilerRt.package)" "$D/compiler-rt-18.deb" \
+      "$(lock_value compilerRt.sha256)"
+  fi
+  ar p "$D/compiler-rt-18.deb" data.tar.zst | zstd -dc \
+    | tar -xOf - "*/$BUILTINS_NAME" > "$D/$BUILTINS_NAME.tmp" \
+    || { rm -f "$D/$BUILTINS_NAME.tmp"; die "cannot extract $D/$BUILTINS_NAME from compiler-rt-18.deb"; }
+  [ -s "$D/$BUILTINS_NAME.tmp" ] || { rm -f "$D/$BUILTINS_NAME.tmp"; die "empty $D/$BUILTINS_NAME"; }
+  mv "$D/$BUILTINS_NAME.tmp" "$D/$BUILTINS_NAME"
+fi
+
+# --- data-root patch: the framework writes its cache and app.log under /data/patch-radar ---
+# The files are restored first, so a checkout patched for the old data folder (/data/updates-helper)
+# is upgraded too; the second name in the pattern covers a restore that left it in place.
+git -C "$R" checkout -- "${PATCHED_FILES[@]}"
+for f in "${PATCHED_FILES[@]}"; do
+  perl -pi -e 's{/data/(?:ps5-react|updates-helper)}{/data/patch-radar}g' "$R/$f"
+done
+
+# The patches below are applied once, recognised by marker comments. The markers keep the text
+# "updates-helper:" (the project's earlier name) so that checkouts patched before the rename stay
+# recognised and are never patched twice.
+
+# --- numeric-firmware patch (v2): DeviceInfo.firmware is the console's own firmware version ---
+# sceKernelGetSystemSwVersion, which the framework asks, answers with another version line
+# (13.590.001 on firmware 13.60.00.07; 12.590.001 on 11.60), so it is only the last resort. The
+# patch asks sceKernelGetProsperoSystemSwVersion and the sysctl kern.sdk_version, reads the branch
+# in kern.version as a third witness, and reports "<firmware> (sw .., pro .., sdk .., kern ..)".
+# It applies to a pristine checkout and to one that carries the first version of this patch. Applied
+# once (marker comment); each piece of source it replaces must be there exactly once, or no file is
+# written.
+FIRMWARE_FILE=$R/native/ps5/host_platform.cpp
+FIRMWARE_HEADER=$R/native/shared/host_api.hpp
+FIRMWARE_MARKER='updates-helper: numeric firmware v2'
+if ! grep -qF "$FIRMWARE_MARKER" "$FIRMWARE_FILE" 2>/dev/null || ! grep -qF "$FIRMWARE_MARKER" "$FIRMWARE_HEADER" 2>/dev/null; then
+  [ -f "$FIRMWARE_FILE" ] || die "numeric-firmware patch: $FIRMWARE_FILE is missing (framework changed)"
+  [ -f "$FIRMWARE_HEADER" ] || die "numeric-firmware patch: $FIRMWARE_HEADER is missing (framework changed)"
+  perl - "$FIRMWARE_MARKER" "$FIRMWARE_FILE" "$FIRMWARE_HEADER" <<'PERL' || die "numeric-firmware patch: the expected lines were not found in $FIRMWARE_FILE or $FIRMWARE_HEADER (framework changed); both files were left as they were"
+my ($marker, $source_file, $header_file) = @ARGV;
+
+# What device_info does about the firmware: in the framework, and after the first version of this patch.
+my $pristine = q{  SystemSwVersion version{};
+  version.size = sizeof version;
+  if (sceKernelGetSystemSwVersion(&version) == 0)
+    std::snprintf(info.firmware, sizeof info.firmware, "%.*s",
+                  static_cast<int>(sizeof version.version_string), version.version_string);
+};
+my $first_version = q{  SystemSwVersion version{};
+  version.size = sizeof version;
+  if (sceKernelGetSystemSwVersion(&version) == 0) {
+    // updates-helper: numeric firmware. The string is the kernel version (13.590.001 on firmware
+    // 13.60.00); the number is the firmware itself: 0x13600007 reads 13.60.00.07.
+    if (version.version != 0)
+      std::snprintf(info.firmware, sizeof info.firmware, "%02x.%02x.%02x.%02x",
+                    (version.version >> 24) & 0xffu, (version.version >> 16) & 0xffu,
+                    (version.version >> 8) & 0xffu, version.version & 0xffu);
+    else
+      std::snprintf(info.firmware, sizeof info.firmware, "%.*s",
+                    static_cast<int>(sizeof version.version_string), version.version_string);
+  }
+};
+my $call = q{  // updates-helper: numeric firmware v2 (system_firmware above).
+  system_firmware(info.firmware, sizeof info.firmware);
+};
+my $function = "void device_info(DeviceInfo& info) {\n";
+my $helpers = q{namespace {
+// updates-helper: numeric firmware v2. The firmware that games are checked against.
+// sceKernelGetSystemSwVersion is not it: it answers with another version line (13.590.001 on
+// firmware 13.60.00.07, 12.590.001 on 11.60), so it is the last resort here. The console's own
+// version comes from sceKernelGetProsperoSystemSwVersion (same 0x28-byte block) and from the sysctl
+// kern.sdk_version ({CTL_KERN, 46}); the branch named in kern.version ("releases/13.60") is a third
+// witness. Each source is optional: one that is missing or refused is left out.
+OptionalSymbol<int (*)(SystemSwVersion*)> prospero_sw_version{"sceKernelGetProsperoSystemSwVersion"};
+
+// A packed version (0x13600007 is 13.60.00.07) counts only when every digit is a decimal one.
+bool packed_version(std::uint32_t value) {
+  if ((value >> 24) == 0) return false;
+  for (int shift = 0; shift < 32; shift += 4)
+    if (((value >> shift) & 0xfu) > 9) return false;
+  return true;
+}
+
+// "13.60.00.07", or the raw number when it is not a packed version.
+void version_text(char* out, std::size_t size, std::uint32_t value) {
+  if (packed_version(value))
+    std::snprintf(out, size, "%02x.%02x.%02x.%02x", (value >> 24) & 0xffu, (value >> 16) & 0xffu,
+                  (value >> 8) & 0xffu, value & 0xffu);
+  else
+    std::snprintf(out, size, "0x%08x", value);
+}
+
+// "13.60" from "... r229358/releases/13.60 Jul 17 ...", or "" when the text names no such branch.
+void release_branch(const char* build, char* out, std::size_t size) {
+  out[0] = '\0';
+  const char* at = std::strstr(build, "releases/");
+  if (!at) return;
+  at += 9;
+  const auto digit = [](char c) { return c >= '0' && c <= '9'; };
+  std::size_t major = 0;
+  while (major < 2 && digit(at[major])) ++major;
+  if (major == 0 || at[major] != '.' || !digit(at[major + 1]) || !digit(at[major + 2]) || digit(at[major + 3])) return;
+  std::snprintf(out, size, "%.*s", static_cast<int>(major + 3), at);
+}
+
+// "<firmware> (sw .., pro .., sdk .., kern ..)": the chosen version, then what each source said.
+void resolve_firmware(char* out, std::size_t size) {
+  std::uint32_t legacy = 0, prospero = 0, sdk = 0;
+  SystemSwVersion block{};
+  block.size = sizeof block;
+  char legacy_text[sizeof block.version_string + 1] = "";
+  if (sceKernelGetSystemSwVersion(&block) == 0) {
+    legacy = block.version;
+    std::snprintf(legacy_text, sizeof legacy_text, "%.*s",
+                  static_cast<int>(sizeof block.version_string), block.version_string);
+  }
+  if (const auto getter = prospero_sw_version.get()) {
+    SystemSwVersion own{};
+    own.size = sizeof own;
+    if (getter(&own) == 0) prospero = own.version;
+  }
+  int mib[2] = {CTL_KERN, 46};
+  std::uint32_t number = 0;
+  std::size_t number_size = sizeof number;
+  if (sysctl(mib, 2, &number, &number_size, nullptr, 0) == 0 && number_size == sizeof number) sdk = number;
+  // A build text longer than the buffer fails the call but still fills it; the last byte stays 0.
+  char build[1024] = "", branch[8] = "";
+  std::size_t build_size = sizeof build - 1;
+  sysctl_by_name("kern.version", build, &build_size);
+  release_branch(build, branch, sizeof branch);
+
+  // The console's own sources first, and the higher of the two (a spoofed kernel reports the
+  // higher one, and games are checked against it); then the branch; the other line only when alone.
+  const std::uint32_t from_getter = packed_version(prospero) ? prospero : 0;
+  const std::uint32_t from_sysctl = packed_version(sdk) ? sdk : 0;
+  const std::uint32_t own = from_getter > from_sysctl ? from_getter : from_sysctl;
+  char chosen[16] = "";
+  if (own) version_text(chosen, sizeof chosen, own);
+  else if (*branch) std::snprintf(chosen, sizeof chosen, "%s", branch);
+  else if (packed_version(legacy)) version_text(chosen, sizeof chosen, legacy);
+  else {
+    std::snprintf(out, size, "%s", legacy_text);
+    return;
+  }
+
+  char witnesses[96] = "", text[16] = "";
+  const auto add = [&witnesses](const char* label, const char* value) {
+    const std::size_t used = std::strlen(witnesses);
+    std::snprintf(witnesses + used, sizeof witnesses - used, "%s%s %s", used ? ", " : "", label, value);
+  };
+  if (legacy) { version_text(text, sizeof text, legacy); add("sw", text); }
+  if (prospero) { version_text(text, sizeof text, prospero); add("pro", text); }
+  if (sdk) { version_text(text, sizeof text, sdk); add("sdk", text); }
+  if (*branch) add("kern", branch);
+  std::snprintf(out, size, "%s (%s)", chosen, witnesses);
+}
+
+// The firmware does not change while the title runs: asked once, logged once.
+void system_firmware(char* out, std::size_t size) {
+  static char resolved[128] = "";
+  static bool done = false;
+  if (!done) {
+    done = true;
+    resolve_firmware(resolved, sizeof resolved);
+    async_log::write("[PS5-REACT] firmware %s", resolved);
+  }
+  std::snprintf(out, size, "%s", resolved);
+}
+} // namespace
+
+};
+
+# file => list of [alternatives of the text to replace, replacement]
+my %edits = (
+  $source_file => [
+    [[$function], $helpers . $function],
+    [[$pristine, $first_version], $call],
+  ],
+  $header_file => [
+    [[qq{  char firmware[32] = "";\n}],
+     qq{  char firmware[128] = ""; // updates-helper: numeric firmware v2: the version and what each source said\n}],
+  ],
+);
+
+my %patched;
+for my $file ($source_file, $header_file) {
+  local $/;
+  open(my $in, '<', $file) or die "cannot read $file\n";
+  my $text = <$in>;
+  close $in;
+  next if index($text, $marker) >= 0;
+  for my $edit (@{$edits{$file}}) {
+    my ($alternatives, $new) = @$edit;
+    my @found = grep { index($text, $_) >= 0 } @$alternatives;
+    exit 3 if @found != 1 || index($text, $found[0], index($text, $found[0]) + 1) >= 0;
+    substr($text, index($text, $found[0]), length $found[0]) = $new;
+  }
+  $patched{$file} = $text;
+}
+for my $file (sort keys %patched) {
+  open(my $out, '>', "$file.patching") or die "cannot write $file.patching\n";
+  print $out $patched{$file};
+  close $out or die "cannot write $file.patching\n";
+  rename("$file.patching", $file) or die "cannot replace $file\n";
+}
+PERL
+  grep -qF "$FIRMWARE_MARKER" "$FIRMWARE_FILE" && grep -qF "$FIRMWARE_MARKER" "$FIRMWARE_HEADER" \
+    || die "numeric-firmware patch: $FIRMWARE_FILE or $FIRMWARE_HEADER is still unpatched"
+fi
+
+# --- request-pool patch: four services for requests answered in memory, so four run at once ---
+# The framework has one such service with one network thread, so Http.request calls run one after
+# another. Routing only: the download service and the Service class's own work are untouched.
+# Applied once (marker comment); every piece of source it replaces must be there exactly once, or
+# nothing is written.
+POOL_FILE=$R/native/shared/network.cpp
+POOL_MARKER='updates-helper: request pool'
+if ! grep -qF "$POOL_MARKER" "$POOL_FILE" 2>/dev/null; then
+  [ -f "$POOL_FILE" ] || die "request-pool patch: $POOL_FILE is missing (framework changed)"
+  perl - "$POOL_FILE" <<'PERL' || die "request-pool patch: the expected lines were not found in $POOL_FILE (framework changed); the file was left as it was"
+my ($file) = @ARGV;
+local $/;
+open(my $in, '<', $file) or die "cannot read $file\n";
+my $source = <$in>;
+close $in;
+
+my @edits = (
+  # 1. Service: a load figure for the routing.
+  [q{  bool running() const { return running_; }
+}, q{  bool running() const { return running_; }
+  // updates-helper: request pool. Tasks still to finish, for picking the least busy pool member. A
+  // full queue (finished tasks count until they are polled) reports no room at all.
+  unsigned unfinished() {
+    std::lock_guard lock(mutex_);
+    if (jobs_.size() >= max_jobs) return ~0u;
+    unsigned count = 0;
+    for (const auto& job : jobs_) if (!job->finalized) ++count;
+    return count;
+  }
+}],
+  # 2. The one request service becomes four.
+  [q{Service requests{false};
+}, q{// updates-helper: request pool. Four of them, each with a network thread of its own, so four tasks
+// answered in memory run at once instead of one after another.
+std::array<Service, 4> requests{Service{false}, Service{false}, Service{false}, Service{false}};
+}],
+  # 3. Routing: start, stop, enqueue, cancel and poll cover every pool member.
+  [q{// Without the request service, tasks answered in memory queue behind downloads as they did before it.
+bool start() {
+  if (!service.start()) return false;
+  if (!requests.start()) platform_log(("requests share the download thread, theirs did not start: " + requests.error()).c_str());
+  return true;
+}
+void stop() { requests.stop(); service.stop(); }
+std::uint32_t enqueue(Request request, std::string& error) {
+  Service& target = request.destination.empty() && requests.running() ? requests : service;
+  return target.enqueue(std::move(request), error);
+}
+void cancel(std::uint32_t id) { requests.cancel(id); service.cancel(id); }
+std::vector<Snapshot> poll() {
+  std::vector<Snapshot> out = service.poll();
+  for (Snapshot& snapshot : requests.poll()) out.push_back(std::move(snapshot));
+  return out;
+}
+}, q{// updates-helper: request pool. Without a running pool member, tasks answered in memory queue behind
+// downloads as they did before the request service.
+bool start() {
+  if (!service.start()) return false;
+  for (Service& member : requests)
+    if (!member.start()) platform_log(("a request service did not start and is left out: " + member.error()).c_str());
+  return true;
+}
+void stop() { for (Service& member : requests) member.stop(); service.stop(); }
+std::uint32_t enqueue(Request request, std::string& error) {
+  // A task answered in memory goes to the least busy running pool member; the first one wins a tie.
+  Service* target = &service;
+  if (request.destination.empty()) {
+    unsigned least = 0;
+    for (Service& member : requests) {
+      if (!member.running()) continue;
+      const unsigned load = member.unfinished();
+      if (target == &service || load < least) { target = &member; least = load; }
+    }
+  }
+  return target->enqueue(std::move(request), error);
+}
+void cancel(std::uint32_t id) { for (Service& member : requests) member.cancel(id); service.cancel(id); }
+std::vector<Snapshot> poll() {
+  std::vector<Snapshot> out = service.poll();
+  for (Service& member : requests)
+    for (Snapshot& snapshot : member.poll()) out.push_back(std::move(snapshot));
+  return out;
+}
+}],
+);
+
+for my $edit (@edits) {
+  my ($old, $new) = @$edit;
+  my $at = index($source, $old);
+  exit 3 if $at < 0 || index($source, $old, $at + 1) >= 0;
+  substr($source, $at, length $old) = $new;
+}
+open(my $out, '>', "$file.patching") or die "cannot write $file.patching\n";
+print $out $source;
+close $out or die "cannot write $file.patching\n";
+rename("$file.patching", $file) or die "cannot replace $file\n";
+PERL
+  grep -qF "$POOL_MARKER" "$POOL_FILE" || die "request-pool patch: $POOL_FILE is still unpatched"
+fi
+
+# --- request-pool stats patch: the pool says in the log what it did -----------------------------
+# On the console the four pool members did not make a refresh faster, and nothing in the source says
+# why. This adds numbers to the log, and changes nothing else: one line when the pool starts
+# ("request pool: N of 4 members running") and a summary every 50 requests or 10 seconds, whichever
+# comes first ("request pool: served a/b/c/d, peak overlap K, ..."): how many requests each member
+# served, how many ran at the same moment, and where the time of a request went (waiting for a
+# member, name lookup, connecting, TLS, the server's answer). No line per request, no addresses.
+# Needs the request-pool patch above. Applied once (marker comment); every piece of source it
+# replaces must be there exactly once, or nothing is written.
+STATS_MARKER='updates-helper: request pool stats'
+if ! grep -qF "$STATS_MARKER" "$POOL_FILE" 2>/dev/null; then
+  perl - "$POOL_FILE" <<'PERL' || die "request-pool stats patch: the expected lines were not found in $POOL_FILE (framework changed); the file was left as it was"
+my ($file) = @ARGV;
+local $/;
+open(my $in, '<', $file) or die "cannot read $file\n";
+my $source = <$in>;
+close $in;
+my @edits;
+
+# 1. When a task was queued, to tell how long it waited for a pool member.
+my $job_old = <<'CPP';
+  unsigned retries = 0, splits = 0;
+  bool ranged = false, known = false, checkpoint_ready = false, recovering = false;
+CPP
+my $job_new = $job_old . <<'CPP';
+  Clock::time_point queued = Clock::now(); // updates-helper: request pool stats
+CPP
+push @edits, [$job_old, $job_new];
+
+# 2. The counters, ahead of the class whose network threads fill them.
+my $class_old = <<'CPP';
+class Service {
+public:
+CPP
+my $class_new = <<'CPP' . $class_old;
+// updates-helper: request pool stats. What the pool members did, for the log: how many requests each
+// served, how many ran at the same moment and where their time went. Numbers only: no address, no id.
+struct PoolStats {
+  std::mutex mutex;
+  std::array<unsigned, 4> served{};
+  unsigned busy = 0, peak = 0, requests = 0, transfers = 0, connections = 0, failed = 0, cancelled = 0;
+  // Microseconds, summed over the requests of one line.
+  std::uint64_t waited = 0, ran = 0, lookup = 0, connect = 0, tls = 0, answer = 0, total = 0;
+  bool open = false;
+  Clock::time_point since{};
+} pool_stats;
+
+std::uint64_t pool_us(Clock::duration time) {
+  const auto us = std::chrono::duration_cast<std::chrono::microseconds>(time).count();
+  return us > 0 ? static_cast<std::uint64_t>(us) : 0;
+}
+
+// The summary of the requests since the last line, which it closes. Called with the mutex held.
+void pool_summary(char* line, std::size_t size, Clock::time_point now) {
+  PoolStats& s = pool_stats;
+  const auto each = [](std::uint64_t sum, unsigned count) {
+    return static_cast<unsigned long long>(count ? sum / count / 1000 : 0);
+  };
+  std::snprintf(line, size,
+    "request pool: served %u/%u/%u/%u, peak overlap %u, %u requests in %llums, work %llums, avg ms wait=%llu run=%llu, "
+    "%u transfers avg ms lookup=%llu connect=%llu tls=%llu answer=%llu total=%llu, %u new connections, %u failed, %u cancelled",
+    s.served[0], s.served[1], s.served[2], s.served[3], s.peak, s.requests,
+    static_cast<unsigned long long>(pool_us(now - s.since) / 1000), static_cast<unsigned long long>(s.ran / 1000),
+    each(s.waited, s.requests), each(s.ran, s.requests), s.transfers, each(s.lookup, s.transfers),
+    each(s.connect, s.transfers), each(s.tls, s.transfers), each(s.answer, s.transfers), each(s.total, s.transfers),
+    s.connections, s.failed, s.cancelled);
+  s.served = {};
+  s.requests = s.transfers = s.connections = s.failed = s.cancelled = 0;
+  s.waited = s.ran = s.lookup = s.connect = s.tls = s.answer = s.total = 0;
+  s.peak = s.busy; s.open = false;
+}
+
+// A pool member takes up a request that was queued at `queued`.
+void pool_began(Clock::time_point queued, Clock::time_point now) {
+  char line[400] = "";
+  {
+    std::lock_guard lock(pool_stats.mutex);
+    PoolStats& s = pool_stats;
+    // What an earlier run left unreported is not mixed with this one.
+    if (s.open && !s.busy && s.requests && now - s.since >= std::chrono::seconds(10)) pool_summary(line, sizeof line, now);
+    if (!s.open) { s.open = true; s.since = now; }
+    if (++s.busy > s.peak) s.peak = s.busy;
+    s.waited += pool_us(now - queued);
+  }
+  if (*line) platform_log(line);
+}
+
+// Pool member `member` is done with the request it took up at `began`.
+void pool_ended(unsigned member, Clock::time_point began, bool failed, bool cancelled) {
+  const auto now = Clock::now();
+  char line[400] = "";
+  {
+    std::lock_guard lock(pool_stats.mutex);
+    PoolStats& s = pool_stats;
+    if (!s.open) { s.open = true; s.since = now; }
+    if (s.busy) --s.busy;
+    if (member < s.served.size()) ++s.served[member];
+    ++s.requests; s.ran += pool_us(now - began);
+    if (cancelled) ++s.cancelled; else if (failed) ++s.failed;
+    if (s.requests >= 50 || now - s.since >= std::chrono::seconds(10)) pool_summary(line, sizeof line, now);
+  }
+  if (*line) platform_log(line);
+}
+
+// One finished transfer of a pool member: where curl says its time went.
+void pool_transfer(CURL* curl) {
+  curl_off_t lookup = 0, connect = 0, tls = 0, ready = 0, first = 0, total = 0;
+  long connections = 0;
+  curl_easy_getinfo(curl, CURLINFO_NAMELOOKUP_TIME_T, &lookup);
+  curl_easy_getinfo(curl, CURLINFO_CONNECT_TIME_T, &connect);
+  curl_easy_getinfo(curl, CURLINFO_APPCONNECT_TIME_T, &tls);
+  curl_easy_getinfo(curl, CURLINFO_PRETRANSFER_TIME_T, &ready);
+  curl_easy_getinfo(curl, CURLINFO_STARTTRANSFER_TIME_T, &first);
+  curl_easy_getinfo(curl, CURLINFO_TOTAL_TIME_T, &total);
+  curl_easy_getinfo(curl, CURLINFO_NUM_CONNECTS, &connections);
+  const auto span = [](curl_off_t from, curl_off_t to) { return to > from && from >= 0 ? static_cast<std::uint64_t>(to - from) : 0; };
+  std::lock_guard lock(pool_stats.mutex);
+  PoolStats& s = pool_stats;
+  ++s.transfers;
+  s.lookup += span(0, lookup); s.connect += span(lookup, connect); s.tls += span(connect, tls);
+  s.answer += span(ready, first); s.total += span(0, total);
+  if (connections > 0) s.connections += static_cast<unsigned>(connections);
+}
+
+// What is left unreported when the pool stops.
+void pool_flush() {
+  char line[400] = "";
+  {
+    std::lock_guard lock(pool_stats.mutex);
+    if (pool_stats.requests) pool_summary(line, sizeof line, Clock::now());
+  }
+  if (*line) platform_log(line);
+}
+
+CPP
+push @edits, [$class_old, $class_new];
+
+# 3. A finished transfer of a pool member hands in its times.
+my $done_old = <<'CPP';
+        t->result = message->data.result;
+        {
+          std::lock_guard lock(job->mutex);
+          job->snapshot.status = static_cast<int>(t->status);
+CPP
+my $done_new = <<'CPP';
+        t->result = message->data.result;
+        if (!files_ && !file) pool_transfer(t->curl); // updates-helper: request pool stats
+        {
+          std::lock_guard lock(job->mutex);
+          job->snapshot.status = static_cast<int>(t->status);
+CPP
+push @edits, [$done_old, $done_new];
+
+# 4. A pool member counts each request it runs.
+my $loop_old = <<'CPP';
+    run_job(job);
+    if (files_) downloading_file = false;
+CPP
+my $loop_new = <<'CPP';
+    // updates-helper: request pool stats.
+    const auto began = Clock::now();
+    if (!files_) pool_began(job->queued, began);
+    run_job(job);
+    if (!files_) pool_ended(static_cast<unsigned>(this - requests.data()), began, job->failed, job->cancelled);
+    if (files_) downloading_file = false;
+CPP
+push @edits, [$loop_old, $loop_new];
+
+# 5. One line at the start: how many members run.
+my $start_old = <<'CPP';
+  for (Service& member : requests)
+    if (!member.start()) platform_log(("a request service did not start and is left out: " + member.error()).c_str());
+  return true;
+}
+CPP
+my $start_new = <<'CPP';
+  unsigned running = 0;
+  for (Service& member : requests) {
+    if (member.start()) ++running;
+    else platform_log(("a request service did not start and is left out: " + member.error()).c_str());
+  }
+  // updates-helper: request pool stats.
+  platform_log(("request pool: " + std::to_string(running) + " of " + std::to_string(requests.size()) + " members running").c_str());
+  return true;
+}
+CPP
+push @edits, [$start_old, $start_new];
+
+# 6. The rest is reported when the pool stops.
+my $stop_old = <<'CPP';
+void stop() { for (Service& member : requests) member.stop(); service.stop(); }
+CPP
+my $stop_new = <<'CPP';
+void stop() { for (Service& member : requests) member.stop(); pool_flush(); service.stop(); }
+CPP
+push @edits, [$stop_old, $stop_new];
+
+for my $edit (@edits) {
+  my ($old, $new) = @$edit;
+  my $at = index($source, $old);
+  exit 3 if $at < 0 || index($source, $old, $at + 1) >= 0;
+  substr($source, $at, length $old) = $new;
+}
+open(my $out, '>', "$file.patching") or die "cannot write $file.patching\n";
+print $out $source;
+close $out or die "cannot write $file.patching\n";
+rename("$file.patching", $file) or die "cannot replace $file\n";
+PERL
+  grep -qF "$STATS_MARKER" "$POOL_FILE" || die "request-pool stats patch: $POOL_FILE is still unpatched"
+fi
+
+# --- sound-loop patch (v2): Sound.loop(name, {volume}) and Sound.stopLoop() for menu music -------
+# The framework plays only short one-shot WAVs (at most 10 s, no loop, no stop). This adds a looping
+# clip on the mixer's two music streams ("decks"): a feeder thread of its own keeps about 5.5 s of the
+# clip buffered ahead of the audio thread and wraps at the clip's end, so the loop stays sample-exact
+# while the JavaScript/render thread stalls. stopLoop fades out over 20 ms. A clip whose name ends in
+# ".loop" (file *.loop.wav) may be up to 60 s long (other WAVs keep the 10 s cap) and is not converted
+# to floats at start, so it costs its baked 16-bit samples only. Sound.setVolume (the master volume)
+# applies to the loop as well.
+# v2: the two deck rings are made once and reused (a deck is reused only once the mixer has read its
+# ring empty, so no stale frame and no partial fade can reach the new loop); a failed mixer command
+# leaves the playing loop as it was; the bundler and the native code tell a loop clip by the same
+# case-sensitive name; the feeder thread sleeps while no loop plays.
+# Upgrade: a file that lacks the v2 marker is patched from its pristine text (git HEAD of the pinned
+# checkout), so a checkout that carries the first version of this patch is upgraded in place. Every
+# piece of source the patch replaces must be there exactly once, or no file is written.
+LOOP_FILES=(native/shared/sound_api.cpp runtime/js/native.js tools/bundle.mjs)
+LOOP_MARKER='updates-helper: sound loop v2'
+loop_patched() {
+  local f
+  for f in "${LOOP_FILES[@]}"; do grep -qF "$LOOP_MARKER" "$R/$f" 2>/dev/null || return 1; done
+}
+if ! loop_patched; then
+  LOOP_PRISTINE=$(mktemp -d)
+  for f in "${LOOP_FILES[@]}"; do
+    [ -f "$R/$f" ] || { rm -rf "$LOOP_PRISTINE"; die "sound-loop patch: $R/$f is missing (framework changed)"; }
+    git -C "$R" show "HEAD:$f" > "$LOOP_PRISTINE/$(basename "$f")" \
+      || { rm -rf "$LOOP_PRISTINE"; die "sound-loop patch: cannot read the pristine $f from $R (not the pinned git checkout?)"; }
+  done
+  perl - "$LOOP_MARKER" "$LOOP_PRISTINE" "$R" "${LOOP_FILES[@]}" <<'PERL' || { rm -rf "$LOOP_PRISTINE"; die "sound-loop patch: the expected lines were not found in ${LOOP_FILES[*]} (framework changed); the files were left as they were"; }
+my ($marker, $pristine_dir, $root, $source_rel, $js_rel, $bundler_rel) = @ARGV;
+my %edits;
+
+# --- native/shared/sound_api.cpp ---
+my $includes_old = <<'CPP';
+#include "audio/mixer.hpp"
+#include <cstdint>
+#include <cstring>
+#include <ctime>
+#include <vector>
+CPP
+my $includes_new = <<'CPP';
+#include "audio/mixer.hpp"
+#include "audio/stream_ring.hpp"
+#include "thread_name.hpp"
+#include "worker_thread.hpp"
+#include <algorithm>
+#include <chrono>
+#include <condition_variable>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <ctime>
+#include <memory>
+#include <mutex>
+#include <thread>
+#include <vector>
+
+namespace network { void platform_log(const char* line); } // updates-helper: sound loop v2 (the PS5 log)
+CPP
+my $struct_old = <<'CPP';
+  const char* name;
+  std::vector<float> samples; // interleaved stereo, the layout the mixer reads
+CPP
+my $struct_new = <<'CPP';
+  const char* name;
+  const BakedSound* baked = nullptr; // updates-helper: sound loop v2 (the loop reads the baked samples)
+  std::vector<float> samples; // interleaved stereo, the layout the mixer reads
+CPP
+my $loop_anchor = <<'CPP';
+JSValue set_volume(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
+CPP
+my $loop_code = <<'CPP';
+// updates-helper: sound loop v2. Sound.loop(name, volume) plays a baked clip over and over, sample-exact,
+// on one of the mixer's two music streams ("decks"); a new loop starts on the other deck while the old
+// one fades out. Sound.stopLoop() fades it out (20 ms). A feeder thread of its own refills the playing
+// deck's ring from the baked samples every 10 ms and wraps at the clip's end; the ring holds 5.46 s, so
+// neither a stalled JavaScript/render frame nor a late feeder wake-up leaves the audio thread without
+// frames. The feeder sleeps while no loop plays.
+// The two rings are made at the first loop(), stay attached to their streams and are freed only by
+// ps5_react_stop_sound, after the audio thread and the feeder have stopped. A deck is reused only once
+// the mixer has read its ring empty (its loop stopped about 5.5 s of audio earlier, and its 20 ms fade
+// ran out long before): only the mixer may drop frames from a ring it reads, so this is what keeps stale
+// frames out of a new loop. loop() returns false while both decks are busy (on, off, on, off, on within
+// about 5 s) or when the mixer's command queue is full; the loop that plays then plays on.
+// The master volume (Sound.setVolume) applies to the loop as well; the loop's own gain is `volume`.
+constexpr std::size_t kLoopRingFrames = std::size_t{1} << 18; // 5.46 s at 48 kHz, 2 MiB of floats
+constexpr float kLoopFadeIn = 0.01f, kLoopFadeOut = 0.02f;
+constexpr int kLoopDecks = static_cast<int>(hui::audio::Mixer::kStreams);
+
+// A clip imported as <name>.loop.wav is named "<name>.loop": it is only looped, never converted.
+// tools/bundle.mjs tells it by the same case-sensitive test.
+bool is_loop_clip(const char* name) {
+  const std::size_t length = std::strlen(name);
+  return length >= 5 && !std::strcmp(name + length - 5, ".loop");
+}
+
+struct LoopFeed {
+  hui::audio::StreamRing* ring = nullptr; // the ring being filled; nullptr while no loop plays
+  const BakedSound* clip = nullptr;
+  const char* name = "";
+  double position = 0;      // frames into the clip
+  double step = 1;          // the clip's rate over the mixer's (1 for a 48 kHz clip: exact samples)
+  std::uint64_t fed = 0;    // frames written since the loop started
+  std::size_t lowest = 0;   // fewest frames found buffered when the feeder woke
+  std::uint64_t underruns_at_start = 0;
+};
+std::mutex loop_mutex;               // guards loop_feed and loop_feeding
+std::condition_variable loop_wake;   // the feeder waits on it while no loop plays
+LoopFeed loop_feed;
+bool loop_feeding = false;           // the feeder thread runs
+WorkerThread loop_feeder;
+// The JavaScript thread's own state.
+std::unique_ptr<hui::audio::StreamRing> loop_rings[kLoopDecks];
+bool loop_attached[kLoopDecks] = {}; // the mixer was given the ring (it reads it from then on)
+int loop_deck = -1, loop_last_deck = 1; // the deck the loop plays on (-1: none), the one used last
+
+void loop_log(const char* line) {
+  network::platform_log(line);
+#ifndef PROSPERO
+  std::fprintf(stderr, "[sound] %s\n", line);
+#endif
+}
+
+// Writes up to `frames` frames of the feed's clip into its ring, wrapping at the clip's end. Only the
+// ring's one producer calls it: the feeder (loop_mutex held) or loop() on a deck nobody feeds.
+std::size_t loop_fill(LoopFeed& feed, std::size_t frames) {
+  const BakedSound& clip = *feed.clip;
+  float chunk[512 * 2];
+  std::size_t done = 0;
+  while (done < frames) {
+    const std::size_t count = std::min<std::size_t>({frames - done, 512, feed.ring->space()});
+    if (!count) break;
+    for (std::size_t i = 0; i < count; ++i) {
+      const auto a = static_cast<std::uint32_t>(feed.position);
+      const std::uint32_t b = a + 1 < clip.frames ? a + 1 : 0;
+      const float fraction = static_cast<float>(feed.position - a);
+      for (std::uint32_t channel = 0; channel < 2; ++channel) {
+        const std::uint32_t source = clip.channels == 2 ? channel : 0;
+        const float x = clip.samples[std::size_t{a} * clip.channels + source] / 32768.0f;
+        const float y = clip.samples[std::size_t{b} * clip.channels + source] / 32768.0f;
+        chunk[i * 2 + channel] = fraction > 0.0f ? x + (y - x) * fraction : x;
+      }
+      feed.position += feed.step;
+      if (feed.position >= clip.frames) feed.position -= clip.frames;
+    }
+    feed.ring->write(chunk, count);
+    done += count;
+  }
+  feed.fed += done;
+  return done;
+}
+
+// With loop_mutex held: one log line about the loop that ends; then no loop is fed.
+void loop_end_locked() {
+  LoopFeed& feed = loop_feed;
+  if (!feed.ring) return;
+  char line[256];
+  std::snprintf(line, sizeof line,
+    "sound loop %s: %llu frames fed (%.2f passes), fewest buffered %.2f s, mixer underrun grains %llu",
+    feed.name, static_cast<unsigned long long>(feed.fed),
+    static_cast<double>(feed.fed) * feed.step / feed.clip->frames,
+    static_cast<double>(feed.lowest) / hui::audio::kSampleRate,
+    static_cast<unsigned long long>(mixer.stream_underruns() - feed.underruns_at_start));
+  loop_log(line);
+  feed = LoopFeed{};
+}
+
+void loop_feed_thread() {
+  name_thread("sound-loop");
+  std::unique_lock lock(loop_mutex);
+  for (;;) {
+    loop_wake.wait(lock, [] { return loop_feed.ring != nullptr || !loop_feeding; });
+    if (!loop_feeding) return;
+    loop_feed.lowest = std::min(loop_feed.lowest, loop_feed.ring->available());
+    loop_fill(loop_feed, loop_feed.ring->space());
+    lock.unlock();
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    lock.lock();
+  }
+}
+
+// A deck may take a new loop when nothing feeds it and the mixer has read its ring empty.
+bool loop_deck_free(int deck) {
+  return deck != loop_deck && (!loop_attached[deck] || loop_rings[deck]->available() == 0);
+}
+
+JSValue loop(JSContext* ctx, JSValueConst, int argc, JSValueConst* argv) {
+  if (argc < 2) return JS_ThrowTypeError(ctx, "sound.loop: expected name and volume");
+  double volume = 0;
+  if (JS_ToFloat64(ctx, &volume, argv[1])) return JS_EXCEPTION;
+  const char* name = JS_ToCString(ctx, argv[0]);
+  if (!name) return JS_EXCEPTION;
+  Sound* sound = nullptr;
+  for (Sound& candidate : sounds) if (!std::strcmp(candidate.name, name)) sound = &candidate;
+  if (!sound) {
+    const JSValue error = JS_ThrowPlainError(ctx, "sound.loop %s: no imported .wav has this name", name);
+    JS_FreeCString(ctx, name);
+    return error;
+  }
+  JS_FreeCString(ctx, name);
+  if (!audio || !sound->baked || sound->baked->frames < 2) return JS_NewBool(ctx, false);
+  if (!loop_rings[0])
+    for (auto& ring : loop_rings) ring = std::make_unique<hui::audio::StreamRing>(kLoopRingFrames);
+  {
+    std::lock_guard lock(loop_mutex);
+    if (!loop_feeding) {
+      loop_feeding = true;
+      if (!loop_feeder.start(loop_feed_thread, 256 * 1024)) {
+        loop_feeding = false;
+        return JS_NewBool(ctx, false);
+      }
+    }
+  }
+  int deck = -1;
+  for (const int candidate : {loop_last_deck ^ 1, loop_last_deck})
+    if (deck < 0 && loop_deck_free(candidate)) deck = candidate;
+  if (deck < 0) return JS_NewBool(ctx, false);
+  const auto slot = static_cast<std::size_t>(deck);
+  // Nobody feeds this deck and its ring is empty: this thread is its one producer until the hand-over.
+  LoopFeed next;
+  next.ring = loop_rings[deck].get();
+  next.clip = sound->baked;
+  next.name = sound->name;
+  next.step = static_cast<double>(sound->baked->rate) / hui::audio::kSampleRate;
+  next.lowest = kLoopRingFrames;
+  next.underruns_at_start = mixer.stream_underruns();
+  loop_fill(next, kLoopRingFrames); // the whole ring, before the new loop is heard
+  // Every command is posted before anything changes here; one that does not fit leaves the playing
+  // loop as it was, and the frames just written drain unheard (gain 0) like any stopped loop.
+  if (!loop_attached[deck]) {
+    if (!mixer.swap_stream(slot, next.ring)) {
+      next.ring->drain(); // the mixer never had this ring, so this thread may drop what it wrote
+      return JS_NewBool(ctx, false);
+    }
+    loop_attached[deck] = true;
+  }
+  if (loop_deck >= 0 && !mixer.set_stream_gain(static_cast<std::size_t>(loop_deck), 0, kLoopFadeOut))
+    return JS_NewBool(ctx, false);
+  const bool started = mixer.set_stream_gain(slot, static_cast<float>(clamp(volume, 0, 1)), kLoopFadeIn);
+  {
+    std::lock_guard lock(loop_mutex);
+    loop_end_locked();
+    if (started) loop_feed = next;
+  }
+  loop_wake.notify_one();
+  // Without the fade-in the old loop is fading out already: then nothing plays.
+  loop_deck = started ? deck : -1;
+  if (started) loop_last_deck = deck;
+  return JS_NewBool(ctx, started);
+}
+
+JSValue stop_loop(JSContext* ctx, JSValueConst, int, JSValueConst*) {
+  if (!audio || loop_deck < 0) return JS_NewBool(ctx, false);
+  // The ring still holds seconds of the clip, so the fade has frames to play; the feeder stops now.
+  if (!mixer.set_stream_gain(static_cast<std::size_t>(loop_deck), 0, kLoopFadeOut)) return JS_NewBool(ctx, false);
+  {
+    std::lock_guard lock(loop_mutex);
+    loop_end_locked();
+  }
+  loop_deck = -1;
+  return JS_NewBool(ctx, true);
+}
+
+CPP
+my $convert_old = <<'CPP';
+    sound.name = baked.name;
+CPP
+my $convert_new = <<'CPP';
+    sound.name = baked.name;
+    // updates-helper: sound loop v2. A loop clip is only looped, straight from its baked samples, so it
+    // is not converted here (that would cost 8 bytes of RAM per frame).
+    sound.baked = &baked;
+    if (is_loop_clip(baked.name)) {
+      sound.clip = {};
+      sound.pitch = 1;
+      sound.duration_us = 0;
+      continue;
+    }
+CPP
+my $stop_old = <<'CPP';
+void ps5_react_stop_sound() {
+  if (audio) host::stop_audio();
+  audio = false;
+  sounds.clear();
+}
+CPP
+my $stop_new = <<'CPP';
+void ps5_react_stop_sound() {
+  // updates-helper: sound loop v2. Silence and detach the music streams, stop the audio thread, then
+  // the feeder, and only then free the two rings.
+  if (audio)
+    for (std::size_t slot = 0; slot < hui::audio::Mixer::kStreams; ++slot) {
+      mixer.set_stream_gain(slot, 0, 0);
+      mixer.swap_stream(slot, nullptr);
+    }
+  if (audio) host::stop_audio();
+  for (std::size_t slot = 0; slot < hui::audio::Mixer::kStreams; ++slot) mixer.attach_stream(slot, nullptr);
+  {
+    std::lock_guard lock(loop_mutex);
+    loop_end_locked();
+    loop_feeding = false;
+  }
+  loop_wake.notify_all();
+  loop_feeder.join();
+  for (auto& ring : loop_rings) ring.reset();
+  for (bool& attached : loop_attached) attached = false;
+  loop_deck = -1;
+  loop_last_deck = 1;
+  audio = false;
+  sounds.clear();
+}
+CPP
+my $api_old = <<'CPP';
+  JS_SetPropertyStr(ctx, out, "setVolume", JS_NewCFunction(ctx, set_volume, "setVolume", 1));
+CPP
+my $api_new = <<'CPP';
+  JS_SetPropertyStr(ctx, out, "setVolume", JS_NewCFunction(ctx, set_volume, "setVolume", 1));
+  // updates-helper: sound loop v2.
+  JS_SetPropertyStr(ctx, out, "loop", JS_NewCFunction(ctx, loop, "loop", 2));
+  JS_SetPropertyStr(ctx, out, "stopLoop", JS_NewCFunction(ctx, stop_loop, "stopLoop", 0));
+CPP
+$edits{$source_rel} = [
+  [$includes_old, $includes_new],
+  [$struct_old, $struct_new],
+  [$loop_anchor, $loop_code . $loop_anchor],
+  [$convert_old, $convert_new],
+  [$stop_old, $stop_new],
+  [$api_old, $api_new],
+];
+
+# --- runtime/js/native.js ---
+my $js_old = <<'JS';
+  setVolume: volume => host().sound.setVolume(volume),
+};
+JS
+my $js_new = <<'JS';
+  setVolume: volume => host().sound.setVolume(volume),
+  /**
+   * updates-helper: sound loop v2. Loops a baked clip sample-exact (music: import it as *.loop.wav,
+   * up to 60 s), replacing a loop that already plays. Sound.setVolume applies to it as well.
+   * @param {string} name @param {{volume?: number}} [options] volume 0..1
+   * @returns {boolean} whether it started; false without an audio output, and while the two music
+   * streams still play out loops stopped under about 5 s ago
+   */
+  loop: (name, {volume = 1} = {}) => {
+    const sound = host().sound;
+    return typeof sound.loop === 'function' ? sound.loop(name, volume) : false;
+  },
+  /** Fades the loop out (20 ms). @returns {boolean} whether a loop was playing */
+  stopLoop: () => {
+    const sound = host().sound;
+    return typeof sound.stopLoop === 'function' ? sound.stopLoop() : false;
+  },
+};
+JS
+$edits{$js_rel} = [[$js_old, $js_new]];
+
+# --- tools/bundle.mjs ---
+my $cap_old = <<'JS';
+  if (samples.length < channels * 2 || samples.length > 10 * rate * channels) {
+    throw new Error('expected between 2 frames and 10 seconds of audio');
+JS
+my $cap_new = <<'JS';
+  // updates-helper: sound loop v2. Music for Sound.loop is a clip whose name (the file name without
+  // .wav) ends in ".loop", case-sensitive as in native/shared/sound_api.cpp: up to 60 s.
+  const loop = basename(path).replace(/\.[^.]+$/, '').endsWith('.loop');
+  const seconds = loop ? 60 : 10;
+  if (loop && rate !== 48000) {
+    console.warn(`warning: ${path}: ${rate} Hz loop clip is resampled at run time, not sample-exact (use 48000 Hz)`);
+  }
+  if (samples.length < channels * 2 || samples.length > seconds * rate * channels) {
+    throw new Error(`expected between 2 frames and ${seconds} seconds of audio`);
+JS
+$edits{$bundler_rel} = [[$cap_old, $cap_new]];
+
+# Each file that lacks the marker is patched from its pristine text; all are written or none.
+my %patched;
+for my $rel ($source_rel, $js_rel, $bundler_rel) {
+  local $/;
+  open(my $current, '<', "$root/$rel") or die "cannot read $root/$rel\n";
+  my $now = <$current>;
+  close $current;
+  next if index($now, $marker) >= 0;
+  my ($name) = $rel =~ m{([^/]+)$};
+  open(my $in, '<', "$pristine_dir/$name") or die "cannot read the pristine $rel\n";
+  my $text = <$in>;
+  close $in;
+  for my $edit (@{$edits{$rel}}) {
+    my ($old, $new) = @$edit;
+    my $at = index($text, $old);
+    exit 3 if $at < 0 || index($text, $old, $at + 1) >= 0;
+    substr($text, $at, length $old) = $new;
+  }
+  $patched{"$root/$rel"} = $text;
+}
+for my $file (sort keys %patched) {
+  open(my $out, '>', "$file.patching") or die "cannot write $file.patching\n";
+  print $out $patched{$file};
+  close $out or die "cannot write $file.patching\n";
+}
+for my $file (sort keys %patched) {
+  rename("$file.patching", $file) or die "cannot replace $file\n";
+}
+PERL
+  rm -rf "$LOOP_PRISTINE"
+  loop_patched || die "sound-loop patch: ${LOOP_FILES[*]} in $R are still not at v2"
+fi
+
+# --- Python venv (3.12, from mise) ----------------------------------------------------
+if [ ! -x "$R/.venv/bin/python3" ]; then
+  PY=""
+  if command -v mise >/dev/null 2>&1 && PYDIR=$(mise where python@3.12 2>/dev/null); then
+    PY=$PYDIR/bin/python3
+  elif command -v python3.12 >/dev/null 2>&1; then
+    PY=$(command -v python3.12)
+  fi
+  [ -n "$PY" ] && [ -x "$PY" ] || die "Python 3.12 not found (expected from: mise where python@3.12)"
+  "$PY" -m venv "$R/.venv"
+fi
+"$R/.venv/bin/python3" -m pip install --quiet --disable-pip-version-check -r "$R/requirements.txt" \
+  || die "pip install -r requirements.txt failed in $R/.venv"
+
+# --- node modules ---------------------------------------------------------------------
+if [ ! -d "$R/node_modules" ]; then
+  (cd "$R" && npm ci) || die "npm ci failed in $R"
+fi
+
+# The framework installs the bundler's packages itself (npm ci --omit=optional) only when the
+# folder is missing. Repair a damaged install here: a cleanup that removed every "dist" folder
+# under the checkout also removed the packages' own dist folders, and the bundle step then fails.
+BRIDGE=$D/embeddedReact/bridges/quickjs/js
+if [ -d "$BRIDGE/node_modules" ] && [ ! -f "$BRIDGE/node_modules/opentype.js/dist/opentype.js" ]; then
+  echo "repairing $BRIDGE/node_modules"
+  (cd "$BRIDGE" && npm ci --omit=optional) || die "npm ci failed in $BRIDGE"
+fi
+
+echo "toolchain ready: $R"

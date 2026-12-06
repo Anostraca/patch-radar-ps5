@@ -1,0 +1,54 @@
+{
+  "DATA": {
+    "https://example.invalid/ps4/CUSA90002-base.pkg": {
+      "title_id": "CUSA90002",
+      "region": "EUR",
+      "name": "Sample Game One",
+      "version": "01.00",
+      "release": "11-15-2017",
+      "size": 1234567890,
+      "min_fw": "5.05",
+      "cover_url": "https://example.invalid/covers/CUSA90002.png"
+    },
+    "https://example.invalid/ps4/CUSA90002-patch.pkg": {
+      "title_id": "CUSA90002",
+      "region": "EUR",
+      "name": "Sample Game One (update)",
+      "version": "01.01",
+      "release": "02-03-2018",
+      "size": 234567890,
+      "min_fw": "5.05",
+      "cover_url": "https://example.invalid/covers/CUSA90002.png"
+    },
+    "https://example.invalid/mirror/CUSA90002-patch.pkg": {
+      "title_id": "CUSA90002",
+      "region": "EUR",
+      "name": "Sample Game One (update, mirror)",
+      "version": "01.01",
+      "release": "02-03-2018",
+      "size": 234567890,
+      "min_fw": "5.05",
+      "cover_url": "https://example.invalid/covers/CUSA90002.png"
+    },
+    "https://example.invalid/ps4/CUSA11111.pkg": {
+      "title_id": "CUSA11111",
+      "region": "USA",
+      "name": "Sample Game Two™",
+      "version": "",
+      "release": null,
+      "size": 987654321,
+      "min_fw": "9.00",
+      "cover_url": "https://example.invalid/covers/CUSA11111.png"
+    },
+    "https://example.invalid/ps4/CUSA22222.pkg": {
+      "title_id": "CUSA22222",
+      "region": "JPN",
+      "name": "Not Installed Game",
+      "version": "02.10",
+      "release": "06-01-2020",
+      "size": 55555,
+      "min_fw": "7.55",
+      "cover_url": "https://example.invalid/covers/CUSA22222.png"
+    }
+  }
+}
