@@ -64,8 +64,13 @@ See [DISCLAIMER.md](DISCLAIMER.md) for the full position.
    (FTP or any file manager).
 3. ShadowMountPlus registers the tile; start Patch Radar from the home screen.
 
-A release may also carry `PatchRadar-PPSA99562.exfat`, an image of the same folder for setups
-that mount images.
+A release may also carry images of the same folder for ShadowMountPlus, which mounts images
+placed where it scans for homebrew (for example `/mnt/usb0/homebrew/` or `/data/homebrew/`):
+`PatchRadar-PPSA99562.ffpkg` (UFS2, the format ShadowMountPlus recommends) and
+`PatchRadar-PPSA99562.exfat`. ShadowMountPlus's own README warns that mounting images from the
+internal drive can cause shutdown problems; the folder install above avoids that. Use one of
+them or the folder, not several: ShadowMountPlus warns about a duplicate title ID. Check the
+files against `SHA256SUMS` from the same release.
 
 To update, replace the folder. Settings and cache in `/data/patch-radar` are kept.
 ShadowMountPlus copies the tile art only when it first registers a title. To uninstall, delete
@@ -116,7 +121,7 @@ a small tally of the last run's game pages that stated no version: counts, which
 names they had, and the shape of an unread "Update" value (letters as `a`, digits as `9`), never a
 title, a path or the value itself. For all other sources nothing but the listed fields is kept.
 
-`superpsx` is off by default; switch it on with Cross on the Sources screen. It has no lookup
+`superpsx` is on by default; switch it off with Cross on the Sources screen. It has no lookup
 by title ID, so it walks the site's public PS5 and PS4 listing pages (only paths the site's
 robots.txt allows, never its search or API), one request at a time and at least a second
 apart. A listing entry whose name matches an installed game is only a proposal: it is accepted
@@ -124,8 +129,8 @@ when that game's page states the installed title ID. It is checked once a day. T
 reads roughly 180 listing pages (about 4 to 6 minutes, in the background); later runs take
 about 1.5 to 2 minutes.
 
-`notes-mp1st` is off by default because it sends game names to one more site; switch it on
-with Cross on the Sources screen. It asks that site's public WordPress search, limited to its
+`notes-mp1st` is on by default. It sends game names to one more site; switch it off with
+Cross on the Sources screen if you do not want that. It asks that site's public WordPress search, limited to its
 "Title Updates and Patches" posts, once per installed game that has a newer official version.
 Patch notes from both notes sources are unofficial: a note may be missing, or attached to a
 version imperfectly. A post is used only when a version number in its title equals one of the
@@ -167,24 +172,29 @@ version adds is appended to an existing file once, in its default state.
 What leaves the console: the title IDs of installed games, sent to the sources that look up
 per title, and, for the notes sources only, the names of games that have a newer official
 version: `notes-updatecrazy` (on by default, PS5 games) sends them to updatecrazy.com,
-`notes-mp1st` (off by default, PS5 and PS4 games) to mp1st.com. Whole-catalogue sources are downloaded
-as one file, without any title ID. `superpsx`, when switched on, sends no title IDs or names,
+`notes-mp1st` (on by default, PS5 and PS4 games) to mp1st.com. Whole-catalogue sources are downloaded
+as one file, without any title ID. `superpsx` sends no title IDs or names,
 but it requests the page of each matched game, so those requests show the site which of its
 pages match your games. As with any web request, each source also sees the network
 address the request comes from. Nothing else is sent. There is no telemetry and no account.
 
 ## Building from source
 
-The build runs on a Mac (the exFAT script is macOS only). It needs git, Node.js and npm,
+The build runs on a Mac (the image scripts are macOS only). It needs git, Node.js and npm,
 Python 3.12, curl, ar and zstd, plus the host tools the framework's README lists (CMake,
-LLVM 18 and others).
+LLVM 18 and others). The `.ffpkg` image also needs the PS5Upload desktop app: macOS cannot
+write UFS2, so `make-ffpkg.sh` runs that app's engine as a one-off command, with network access
+denied (`PS5UPLOAD_ENGINE_BIN` if the engine binary is not where the app installs it).
 
 ```sh
 scripts/setup-toolchain.sh   # once: framework checkout, dependencies, local patches
 scripts/build.sh             # builds app/ into the framework's dist/PPSA99562 and dist/PPSA99562.zip
 scripts/make-exfat.sh        # optional: exFAT image of the built folder
+scripts/make-ffpkg.sh        # optional: UFS2 .ffpkg image of the built folder
 scripts/make-release.sh      # build, then release/PPSA99562.zip, release/SHA256SUMS, release/param.json
+                             #   --all: both images (--with-exfat --with-ffpkg)
                              #   --with-exfat: also release/PatchRadar-PPSA99562.exfat
+                             #   --with-ffpkg: also release/PatchRadar-PPSA99562.ffpkg
                              #   --strip-unused-helpers: leave unused framework helpers out of the zip
 python3 scripts/make-music.py   # regenerates the original menu music (app/assets/music/)
 "$PATCH_RADAR_TOOLCHAIN/ps5-react/.venv/bin/python" scripts/make-art.py   # regenerates tile (PNG and DDS), backgrounds, app art
@@ -212,6 +222,10 @@ Patches 2 to 6 are recognised by marker comments that keep the project's earlier
 The development helpers `scripts/deploy.sh` and `scripts/console-read.sh` talk to the console
 through a PS5Upload engine: set `PS5_ADDR` to the console's address (required) and, if the engine
 is not at `http://127.0.0.1:19113`, `PS5UPLOAD_ENGINE`.
+
+All files of a release come from one local run of `scripts/make-release.sh --all`, with their
+`SHA256SUMS`: the framework's build is not byte-for-byte reproducible (`eboot.bin` differs
+between two builds of the same source), so files from two builds differ.
 
 ## Tests
 

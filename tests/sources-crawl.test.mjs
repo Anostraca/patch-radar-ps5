@@ -676,7 +676,7 @@ test('a path in the state that is not a post path is never asked for', async () 
   }
 });
 
-// ---------------------------------------------------------------- off by default
+// ---------------------------------------------------------------- switched off
 
 test('disabled source: not one request, nothing in the state', async () => {
   const lib = library();

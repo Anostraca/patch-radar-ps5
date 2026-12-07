@@ -57,9 +57,9 @@ test('default sources: the five from the plan, the PS4 patch history, the listin
     {id: 'blackbox', type: 'blackbox-v2', enabled: true, url: 'https://raw.githubusercontent.com/D3ATHLY/blackbox/HEAD/catalog/catalogue-v2.json', intervalMinutes: 60},
     {id: 'overdrive', type: 'overdrive-release', enabled: true, url: 'https://raw.githubusercontent.com/MyLuxy/overdrive/HEAD/app/data/releases/{titleId}.json', intervalMinutes: 60},
     {id: 'dlpsgame', type: 'wordpress-search', enabled: true, url: 'https://dlpsgame.com/wp-json/wp/v2/posts?search={titleId}&per_page=5&_fields=id,title,modified,content', intervalMinutes: 60},
-    {id: 'superpsx', type: 'listing-crawl', enabled: false, url: 'https://www.superpsx.com', intervalMinutes: 1440},
+    {id: 'superpsx', type: 'listing-crawl', enabled: true, url: 'https://www.superpsx.com', intervalMinutes: 1440},
     {id: 'notes-updatecrazy', type: 'updatecrazy-notes', enabled: true, url: 'https://updatecrazy.com/wp-json/wp/v2/posts?search={query}&per_page=12&orderby=date&_fields=date,title,excerpt', intervalMinutes: 1440},
-    {id: 'notes-mp1st', type: 'mp1st-notes', enabled: false, url: 'https://mp1st.com/wp-json/wp/v2/posts?search={query}&categories=52&orderby=relevance&per_page=20&_fields=date,title,excerpt', intervalMinutes: 1440},
+    {id: 'notes-mp1st', type: 'mp1st-notes', enabled: true, url: 'https://mp1st.com/wp-json/wp/v2/posts?search={query}&categories=52&orderby=relevance&per_page=20&_fields=date,title,excerpt', intervalMinutes: 1440},
   ]);
   // The crawl source has a base address only: no search, no REST route, nothing robots.txt closes.
   assert.equal(/wp-json|[?&]s=|search|rest_route/.test(defaultSources().find(entry => entry.id === 'superpsx').url), false);
@@ -478,11 +478,11 @@ test('migration: the file is appended to, not cleaned; an entry of the owner wit
   assert.deepEqual(JSON.parse(fs.readFile(SOURCES)), [...file, byId('official-orbis')]);
 });
 
-test('migration: an install that predates the listing crawl gets it once, switched off; deleted, it stays away', () => {
+test('migration: an install that predates the listing crawl gets it once, switched on; deleted, it stays away', () => {
   const before = defaultSources().filter(entry => entry.id !== 'superpsx').map(entry => (entry.id === 'blackbox' ? {...entry, enabled: false} : entry));
   const offered = DEFAULT_IDS.filter(id => id !== 'superpsx');
   const {fs, store} = storeWith({[SOURCES]: JSON.stringify(before), [CONFIG]: JSON.stringify({firmware: '10.01', hidden: [], sourceDefaults: offered})});
-  const crawl = {id: 'superpsx', type: 'listing-crawl', enabled: false, url: 'https://www.superpsx.com', intervalMinutes: 1440};
+  const crawl = {id: 'superpsx', type: 'listing-crawl', enabled: true, url: 'https://www.superpsx.com', intervalMinutes: 1440};
 
   assert.deepEqual(store.loadSources(), [...before, crawl]);
   assert.deepEqual(JSON.parse(fs.readFile(SOURCES)), [...before, crawl], 'appended after the owner\'s entries, which stay as they were');
@@ -492,21 +492,21 @@ test('migration: an install that predates the listing crawl gets it once, switch
   assert.deepEqual(createStore(fs).loadSources(), [...before, crawl]);
   assert.equal(writes(fs).length, 2);
 
-  // the owner switches it on: that is kept, and nothing is added again
-  assert.equal(store.saveSources([...before, {...crawl, enabled: true}]), true);
-  assert.equal(createStore(fs).loadSources().find(entry => entry.id === 'superpsx').enabled, true);
+  // the owner switches it off: that is kept, and nothing is added again
+  assert.equal(store.saveSources([...before, {...crawl, enabled: false}]), true);
+  assert.equal(createStore(fs).loadSources().find(entry => entry.id === 'superpsx').enabled, false);
   // the owner deletes it: it never comes back
   fs.writeFile(SOURCES, JSON.stringify(before));
   assert.deepEqual(createStore(fs).loadSources(), before);
   assert.deepEqual(createStore(fs).loadSources(), before);
 });
 
-test('migration: an install that predates the second patch-notes site gets it once, switched off; deleted, it stays away', () => {
+test('migration: an install that predates the second patch-notes site gets it once, switched on; deleted, it stays away', () => {
   // Everything up to the first notes site was offered; the owner switched that one off.
   const before = defaultSources().filter(entry => entry.id !== 'notes-mp1st').map(entry => (entry.id === 'notes-updatecrazy' ? {...entry, enabled: false} : entry));
   const offered = DEFAULT_IDS.filter(id => id !== 'notes-mp1st');
   const {fs, store} = storeWith({[SOURCES]: JSON.stringify(before), [CONFIG]: JSON.stringify({firmware: '10.01', hidden: [], sourceDefaults: offered})});
-  const mp1st = {id: 'notes-mp1st', type: 'mp1st-notes', enabled: false, url: 'https://mp1st.com/wp-json/wp/v2/posts?search={query}&categories=52&orderby=relevance&per_page=20&_fields=date,title,excerpt', intervalMinutes: 1440};
+  const mp1st = {id: 'notes-mp1st', type: 'mp1st-notes', enabled: true, url: 'https://mp1st.com/wp-json/wp/v2/posts?search={query}&categories=52&orderby=relevance&per_page=20&_fields=date,title,excerpt', intervalMinutes: 1440};
 
   assert.deepEqual(store.loadSources(), [...before, mp1st]);
   assert.deepEqual(JSON.parse(fs.readFile(SOURCES)), [...before, mp1st], 'appended after the owner\'s entries, which stay as they were');
@@ -516,9 +516,9 @@ test('migration: an install that predates the second patch-notes site gets it on
   assert.deepEqual(createStore(fs).loadSources(), [...before, mp1st]);
   assert.equal(writes(fs).length, 2);
 
-  // the owner switches it on: that is kept, and nothing is added again
-  assert.equal(store.saveSources([...before, {...mp1st, enabled: true}]), true);
-  assert.equal(createStore(fs).loadSources().find(entry => entry.id === 'notes-mp1st').enabled, true);
+  // the owner switches it off: that is kept, and nothing is added again
+  assert.equal(store.saveSources([...before, {...mp1st, enabled: false}]), true);
+  assert.equal(createStore(fs).loadSources().find(entry => entry.id === 'notes-mp1st').enabled, false);
   // the owner deletes it: it never comes back
   fs.writeFile(SOURCES, JSON.stringify(before));
   assert.deepEqual(createStore(fs).loadSources(), before);

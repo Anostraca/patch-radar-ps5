@@ -27,8 +27,9 @@ already have the tile.
    `sce_sys/icon0.png`, `sce_sys/icon0.dds`, `notices/`, ...), plus `release/SHA256SUMS` and `release/param.json` (a
    copy of the generated `sce_sys/param.json`). The zip is reproducible: an unchanged tree gives
    the same sha256. Check with `unzip -l release/PPSA99562.zip | head`.
-3. Optional: `scripts/make-release.sh --with-exfat` also writes
-   `release/PatchRadar-PPSA99562.exfat` (not accepted by ProsperoStore).
+3. Optional: `scripts/make-release.sh --all` also writes the ShadowMountPlus images
+   `release/PatchRadar-PPSA99562.ffpkg` and `release/PatchRadar-PPSA99562.exfat` (images are
+   not accepted by ProsperoStore).
    `--strip-unused-helpers` leaves the framework helpers the app never opens out of the zip.
 4. Commit, tag the built commit `01.000.000`, push, and publish a GitHub release for that tag
    with `PPSA99562.zip` attached. Write the release notes from `CHANGELOG.md`.
@@ -100,12 +101,12 @@ Description:
 > exists. For every installed PS5 and PS4 game it shows the installed version, the newest
 > official version with its date, size and required firmware (with a warning when it needs a
 > newer firmware than your console has), and the newest version named by community version
-> lists, with format, region and, where given, size. PS4 games get a short official change-log preview; PS5 games
-> (and, with an optional source, PS4 games) can get a short unofficial patch-notes preview.
+> lists, with format, region and, where given, size. PS4 games get a short official change-log preview; PS5 and
+> PS4 games can get a short unofficial patch-notes preview.
 >
 > It is a version checker, not a store: it never downloads, installs or links to game content,
 > stores no download links, and only looks at games you have installed. Every source is
-> optional and can be switched on or off on the Sources screen; a few more sources are
+> optional and can be switched on or off on the Sources screen; one more source is
 > available but off by default. The list is drawn from a local cache and refreshed in
 > the background every hour, or on request.
 >

@@ -4,12 +4,16 @@
 #   release/PPSA99562.zip   one top folder, PPSA99562/ (eboot.bin, sce_sys/, notices/, ...); its
 #                           notices/ also hold ChakraPetch-OFL.txt and PatchRadar-NOTICE.txt (NOTICE.md)
 #   release/param.json      the sce_sys/param.json the build generated (titleId, contentVersion)
-#   release/SHA256SUMS      sha256 of the zip (and of the exFAT image when there is one)
+#   release/SHA256SUMS      sha256 of the zip and of each image made in this run
 #   release/PatchRadar-PPSA99562.exfat   only with --with-exfat (scripts/make-exfat.sh, macOS)
+#   release/PatchRadar-PPSA99562.ffpkg   only with --with-ffpkg (scripts/make-ffpkg.sh, macOS and
+#                           the PS5Upload desktop app's engine)
 # The zip is reproducible: sorted entries, fixed dates and modes, no macOS metadata files, so the
-# same built folder always gives the same sha256.
+# same built folder always gives the same sha256. At the end the release files are listed with
+# their size and sha256.
 #
-# Usage: make-release.sh [--with-exfat] [--strip-unused-helpers]
+# Usage: make-release.sh [--all] [--with-exfat] [--with-ffpkg] [--strip-unused-helpers]
+#   --all                   both images, the same as --with-exfat --with-ffpkg
 #   --strip-unused-helpers  leave out the framework helpers this app never opens: pkg-installer.elf,
 #                           rar-extract.elf, browser-capture.elf, relauncher.elf (lapy.elf stays:
 #                           the framework sends it at start-up for file-system access). Off by
@@ -26,18 +30,22 @@ SRC=$R/dist/$TITLE_ID
 OUT=$ROOT/release
 ZIP=$OUT/$TITLE_ID.zip
 EXFAT_NAME=PatchRadar-$TITLE_ID.exfat
+FFPKG_NAME=PatchRadar-$TITLE_ID.ffpkg
 UNUSED_HELPERS=(pkg-installer.elf rar-extract.elf browser-capture.elf relauncher.elf)
 
 die() { echo "make-release: $*" >&2; exit 1; }
 sha256_of() { shasum -a 256 "$1" | cut -d' ' -f1; }
 
 with_exfat=0
+with_ffpkg=0
 strip_helpers=0
 for arg in "$@"; do
   case $arg in
+    --all) with_exfat=1; with_ffpkg=1 ;;
     --with-exfat) with_exfat=1 ;;
+    --with-ffpkg) with_ffpkg=1 ;;
     --strip-unused-helpers) strip_helpers=1 ;;
-    -h|--help) sed -n '3,17p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '3,21p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) die "unknown option: $arg (see --help)" ;;
   esac
 done
@@ -117,6 +125,14 @@ $(sha256_of "$OUT/$EXFAT_NAME")  $EXFAT_NAME"
 elif [ -f "$OUT/$EXFAT_NAME" ]; then
   echo "note: $OUT/$EXFAT_NAME is from an earlier run and is not in SHA256SUMS"
 fi
+if [ "$with_ffpkg" = 1 ]; then
+  "$HERE/make-ffpkg.sh" "$STAGE/$TITLE_ID"
+  cp "$T/out/$FFPKG_NAME" "$OUT/$FFPKG_NAME"
+  sums="$sums
+$(sha256_of "$OUT/$FFPKG_NAME")  $FFPKG_NAME"
+elif [ -f "$OUT/$FFPKG_NAME" ]; then
+  echo "note: $OUT/$FFPKG_NAME is from an earlier run and is not in SHA256SUMS"
+fi
 printf '%s\n' "$sums" > "$OUT/SHA256SUMS"
 
 echo "zip top level:"
@@ -125,5 +141,8 @@ echo "zip: $ZIP"
 echo "sha256: $(sha256_of "$ZIP")"
 echo "size: $(stat -f%z "$ZIP") bytes, $zip_files files"
 echo "param.json: $OUT/param.json ($(grep -E '"(titleId|contentVersion)"' "$OUT/param.json" | tr -d ' \n' | sed 's/,$//'))"
-echo "SHA256SUMS:"
-sed 's/^/  /' "$OUT/SHA256SUMS"
+echo "SHA256SUMS: $OUT/SHA256SUMS"
+echo "release files:"
+while read -r sum name; do
+  printf '  %-34s %11s bytes  %s\n' "$name" "$(stat -f%z "$OUT/$name")" "$sum"
+done < "$OUT/SHA256SUMS"

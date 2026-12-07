@@ -11,8 +11,8 @@ First public release.
 - Warns when a newer official version needs a newer firmware than the console has.
 - Short official change-log preview for PS4 games; optional unofficial patch-notes preview for
   PS5 games, shown only when it matches a newer official version.
-- Second unofficial patch-notes source, `notes-mp1st`, off by default because it sends game
-  names to one more site: PS5 and PS4 games, looked up by name, one request per game with a
+- Second unofficial patch-notes source, `notes-mp1st`, on by default (it sends game names to
+  one more site; switch it off on the Sources screen): PS5 and PS4 games, looked up by name, one request per game with a
   newer official version.
 - A note is attached to the version number in its post title that equals an official version,
   and only when the post date is close to that version's date.
@@ -24,7 +24,7 @@ First public release.
 - Sources screen with each source's state, last success and last error; Cross switches a
   source on or off (also editable in `sources.json`). The list scrolls when it has more than
   ten sources.
-- Optional `superpsx` source, off by default: walks the site's public listing pages one request
+- Optional `superpsx` source, on by default: walks the site's public listing pages one request
   at a time, confirms a match by the title ID on the game's page, keeps version, region and
   size, and stores the path of each matched game's listing page; checked once a day. Each run
   keeps a small tally of game pages that stated no version (counts, field names, value shapes).
@@ -43,3 +43,6 @@ First public release.
 - Versions that community lists write in short form (for example `1.004`) are matched against known
   official versions.
 - No downloads, no download links, no installation, no accounts.
+- Release files: `PPSA99562.zip` (the title folder), and for ShadowMountPlus the images
+  `PatchRadar-PPSA99562.ffpkg` (UFS2, recommended) and `PatchRadar-PPSA99562.exfat`, with
+  `SHA256SUMS`.

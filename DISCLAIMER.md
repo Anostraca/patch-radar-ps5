@@ -33,12 +33,12 @@ or DNS settings.
   links. The app keeps only the fields it shows (version, format, region, required firmware,
   date, size and short notes) and discards everything else in memory; the one exception is the
   listing-page path of `superpsx`, described above.
-- `superpsx` is off by default and is used only if you switch it on. It walks that site's public
+- `superpsx` is on by default; switch it off on the Sources screen if you do not want it. It walks that site's public
   PS5 and PS4 listing pages (only paths the site's robots.txt allows, never its search or API),
   one request at a time and at least a second apart, and accepts a match only when the game's
   page states the installed title ID.
-- `notes-mp1st`, a second unofficial patch-notes site, is off by default and is used only if
-  you switch it on. It sends the names of installed games that have a newer official version
+- `notes-mp1st`, a second unofficial patch-notes site, is on by default; switch it off on the
+  Sources screen if you do not want it. It sends the names of installed games that have a newer official version
   to that site.
 - For the patch-history sources, the app reads a title's public patch-history page the way a
   browser does, including the short-lived page key the site embeds for its own patch-list

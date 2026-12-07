@@ -60,11 +60,11 @@ test('adapter descriptor: notes for PS5 and PS4 titles with a usable name, asked
   assert.equal(adapters['updatecrazy-notes'].appliesTo(ps4Title), false);
 });
 
-test('default source: off, asked once a day, the category of title updates, never for the post link', () => {
+test('default source: on, asked once a day, the category of title updates, never for the post link', () => {
   assert.deepEqual(source, {
     id: 'notes-mp1st',
     type: 'mp1st-notes',
-    enabled: false,
+    enabled: true,
     url: 'https://mp1st.com/wp-json/wp/v2/posts?search={query}&categories=52&orderby=relevance&per_page=20&_fields=date,title,excerpt',
     intervalMinutes: 1440,
   });
