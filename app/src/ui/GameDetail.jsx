@@ -9,10 +9,11 @@ import {View, Text} from '@ps5-react/core';
 import {clip, detailView, gameLabel} from './format.js';
 
 const NAME_BYTES = 120;
-// Rows under the tiles: the pane is 474 px tall inside its padding, the name and the tiles take
-// 160 of it, a table 20 px for its heading and 24 px a row, a note 45 px and 22 px a line; twelve
-// units as detailView counts them never come to more than the 314 px left.
-const MAX_UNITS = 12;
+// Rows under the tiles: the pane is 450 px tall inside its padding, the name and the tiles take
+// 160 of it, a table 20 px for its heading and 24 px a row, the changelog 36 px for its heading and
+// 20 px a row (a row and a half, and five sixths of a row, as detailView counts them); eleven units
+// never come to more than the 290 px left.
+const MAX_UNITS = 11;
 const BIG_CHARS = 7; // "100.056": the longest version a tile shows in the large size
 const SHORT_VERSION_CHARS = 6; // "10.041": what the narrow version column of a table holds (52 px)
 
@@ -109,12 +110,28 @@ function OfficialRow({row, wide}) {
 
 // A row of the stores table. After the version: a "stale" mark, a firmware warning, formats and
 // region, and what the source wrote about the entry; the last of them is cut where the row ends.
+// With the format filter on, a version's rows have `match`: the versions in that format stand
+// out (their formats in white), the others step back as a whole.
 function StoreRow({row, wide}) {
   if (row.kind === 'note') {
     return (
       <View className="h-[24px] flex-row items-center gap-2">
         <View className="w-[76px]" />
-        <Text className="flex-1 font-inter text-small text-dim truncate">{row.text}</Text>
+        <Text className={row.match === false ? 'flex-1 font-inter text-small text-dim/40 truncate' : 'flex-1 font-inter text-small text-dim truncate'}>{row.text}</Text>
+      </View>
+    );
+  }
+  if (row.kind === 'store' && row.match === false) {
+    return (
+      <View className="h-[24px] flex-row items-center gap-2">
+        <Text className="w-[76px] font-num text-table text-dim/40 truncate">{row.source}</Text>
+        <Text className={wide ? 'w-[80px] font-num text-table text-dim/40 truncate' : 'w-[52px] font-num text-table text-dim/40 truncate'}>{row.version}</Text>
+        {row.mark ? <Text className="font-num text-table text-dim/40">{row.mark}</Text> : null}
+        {row.warn ? <Text className="font-num text-table text-dim/40">{row.warn}</Text> : null}
+        {row.note && row.facts ? <Text className="font-num text-table text-dim/40">{row.facts}</Text> : null}
+        {row.note
+          ? <Text className="flex-1 font-inter text-small text-dim/40 truncate">{row.note}</Text>
+          : <Text className="flex-1 font-num text-table text-dim/40 truncate">{row.facts}</Text>}
       </View>
     );
   }
@@ -133,43 +150,59 @@ function StoreRow({row, wide}) {
       <Version tone={row.tone} wide={wide} text={row.version} />
       {row.mark ? <Text className="font-num text-table text-warn">{row.mark}</Text> : null}
       {row.warn ? <Text className="font-num text-table text-warn">{row.warn}</Text> : null}
-      {row.note && row.facts ? <Text className={cell}>{row.facts}</Text> : null}
+      {row.note && row.facts ? <Text className={row.match ? 'font-num text-table text-fg' : cell}>{row.facts}</Text> : null}
       {row.note
         ? <Text className="flex-1 font-inter text-small text-dim truncate">{row.note}</Text>
-        : <Text className="flex-1 font-num text-table text-dim truncate">{row.facts}</Text>}
+        : <Text className={row.match ? 'flex-1 font-num text-table text-fg truncate' : 'flex-1 font-num text-table text-dim truncate'}>{row.facts}</Text>}
     </View>
   );
 }
 
 const isWide = table => table.rows.some(row => typeof row.version === 'string' && row.version.length > SHORT_VERSION_CHARS);
 
-// What is new: a rule, a heading that says for which version and from where, the start of the text.
-function Notes({block}) {
+// The changelog: a rule, the heading, then per version one small line of what is known about the
+// text (version, day, source) and the text in short lines; a closing line when there is one.
+function Changelog({block}) {
   return (
     <View>
-      <View className="h-[14px]" />
-      <View className="h-px bg-neon/25" />
       <View className="h-[10px]" />
-      <View className="h-[20px] flex-row items-center gap-2">
-        <Text className={block.mark ? 'font-num text-label text-dim tracking-[0.12em]' : 'flex-1 font-num text-label text-dim tracking-[0.12em] truncate'}>
-          {block.heading.toUpperCase()}
-        </Text>
-        {block.mark ? <Text className="font-num text-label text-warn tracking-[0.12em]">{block.mark.toUpperCase()}</Text> : null}
+      <View className="h-px bg-neon/25" />
+      <View className="h-[7px]" />
+      <View className="h-[18px]">
+        <Text className={label}>{block.heading.toUpperCase()}</Text>
       </View>
-      {block.lines.map((line, index) => (
-        <View key={index} className="h-[22px] justify-center">
-          <Text className="font-inter text-table text-fg truncate">{line}</Text>
+      {block.entries.map(item => (
+        <View key={item.version}>
+          <View className="h-[20px] flex-row items-center gap-2">
+            <Text className="font-num text-label text-fg tracking-[0.12em]">{item.version}</Text>
+            <Text className={item.mark ? 'font-num text-label text-dim tracking-[0.12em]' : 'flex-1 font-num text-label text-dim tracking-[0.12em] truncate'}>
+              {`· ${item.meta}`.toUpperCase()}
+            </Text>
+            {item.mark ? <Text className="font-num text-label text-warn tracking-[0.12em]">{item.mark.toUpperCase()}</Text> : null}
+          </View>
+          {item.items.map((line, index) => (
+            <View key={index} className="h-[20px] flex-row items-center gap-[8px]">
+              <View className="w-[4px] h-[4px] bg-neon/60" />
+              <Text className="flex-1 font-inter text-table text-fg truncate">{line}</Text>
+            </View>
+          ))}
         </View>
       ))}
+      {block.note ? (
+        <View className="h-[20px] justify-center">
+          <Text className="font-num text-table text-dim truncate">{block.note}</Text>
+        </View>
+      ) : null}
     </View>
   );
 }
 
 /**
- * @param {{game: object | null, hidden: boolean, now: number, offStores: string[]}} props
- *   `game` is a GameView; `offStores` are the ids of the store sources that are turned off.
+ * @param {{game: object | null, hidden: boolean, now: number, offStores: string[], format: string}} props
+ *   `game` is a GameView; `offStores` are the ids of the store sources that are turned off;
+ *   `format` is the format filter's value ('ANY' for none).
  */
-export function GameDetail({game, hidden, now, offStores}) {
+export function GameDetail({game, hidden, now, offStores, format}) {
   if (!game) {
     return (
       <View className="flex-1 px-[22px] py-[18px]">
@@ -178,7 +211,7 @@ export function GameDetail({game, hidden, now, offStores}) {
     );
   }
   const platform = game.platform === 'ps4' ? 'PS4' : 'PS5';
-  const view = detailView(game, now, MAX_UNITS, offStores);
+  const view = detailView(game, now, MAX_UNITS, offStores, format);
   const official = view.official;
   const stores = view.stores;
   return (
@@ -210,7 +243,7 @@ export function GameDetail({game, hidden, now, offStores}) {
           </View>
         ) : null}
       </View>
-      {view.notes.map((block, index) => <Notes key={index} block={block} />)}
+      {view.changelog ? <Changelog block={view.changelog} /> : null}
     </View>
   );
 }

@@ -32,6 +32,21 @@ export function compareParts(a, b) {
   return 0;
 }
 
+// The text that parsed versions comparing equal share: the groups as numbers, trailing zero groups
+// left out ('01.052.000' and 'v1.52' are both '1.52').
+export function versionKey(parts) {
+  let end = parts.length;
+  while (end > 1 && parts[end - 1] === 0) end--;
+  return parts.slice(0, end).join('.');
+}
+
+// A PS5 version written short, 'A.B' with B not 0, is A.B.000 or A.000.B. The key of the second
+// reading, or null for a version of another shape. Which one is meant is up to the versions known
+// for the title (status.js: the first reading unless only the second one is known).
+export function longFormKey(parts) {
+  return parts.length === 2 && parts[1] !== 0 ? parts[0] + '.0.' + parts[1] : null;
+}
+
 // null (and anything that does not parse) is lowest; missing parts count as 0.
 export function compareVersions(a, b) {
   const pa = parseVersion(a);

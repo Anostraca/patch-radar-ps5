@@ -565,7 +565,7 @@ test('appliesTo: only false leaves a source out; one that throws does not apply;
 
 // ---------------------------------------------------------------- update facts of official entries
 
-test('official entries carry size, date and notes of the patch; store entries carry them as null', () => {
+test('official entries carry size, date and notes of the patch; a store entry carries only the size its source states', () => {
   const official = [
     { version: '01.056.000', requiredFirmware: '13.40.00.02', isLatest: true, size: '1.2 GB', date: '2026-11-03', notes: 'Stability fixes.', notesChars: 1840 },
     { version: '01.052.000', requiredFirmware: '14.00.00.01', isLatest: false, size: '310 MB', date: null, notes: null, notesChars: null },
@@ -585,9 +585,14 @@ test('official entries carry size, date and notes of the patch; store entries ca
       { version: '01.041.000', listedAs: null, formats: [], regions: [], note: null, newer: false, needsFirmware: null, size: null, date: null, notes: null, notesChars: null },
     ],
   });
-  // a store entry has the same keys, always null
+  // a store entry has the same keys: the size when the source states one, the rest always null
   assert.deepEqual(line(view, BLACKBOX).entries, [
-    { version: 'v01.052', listedAs: null, formats: ['PKG'], regions: [], note: null, newer: true, needsFirmware: '14.00', size: null, date: null, notes: null, notesChars: null },
+    { version: 'v01.052', listedAs: null, formats: ['PKG'], regions: [], note: null, newer: true, needsFirmware: '14.00', size: '9 GB', date: null, notes: null, notesChars: null },
+  ]);
+  const sizes = makeState({ blackbox: [release('v01.052', 'PKG'), release('v01.052', 'exFAT', { size: '4 GB' }), release('v01.052', null, { size: '5 GB' }), release('v01.041', 'PKG', { size: 7 })], official });
+  assert.deepEqual(line(computeGame(title(), sizes, SOURCES, ADAPTERS, FIRMWARE), BLACKBOX).entries.map((e) => [e.version, e.size]), [
+    ['v01.052', '4 GB'], // the first size stated for the version
+    ['v01.041', null], // not a text: nothing
   ]);
   for (const l of view.lines) {
     for (const e of l.entries) {
@@ -853,11 +858,12 @@ function notesState(notes, over) {
 
 test('notes source: a line with the notes of official patches newer than the installed version', () => {
   const state = notesState([
-    note('1.041', 'Installed already.'),
-    note('1.052', 'Fixed crashes.', '2026-10-01'),
-    note('1.056', 'New mode.\nStability.', '2026-11-03'),
+    note('01.041.000', 'Installed already.'),
+    note('01.052.000', 'Fixed crashes.', '2026-10-01'),
+    note('01.056.000', 'New mode.\nStability.', '2026-11-03'),
     note('1.060', 'No official patch has this version.'),
     note('1.05.6', 'Another way to write it: another version.'),
+    note('1.056', 'Equal by value, but not as the official patch writes it.'),
   ]);
   const view = computeGame(title(), state, SOURCES.concat([CRAZY]), NOTES_ADAPTERS, FIRMWARE);
 
@@ -884,16 +890,19 @@ test('notes source: a line with the notes of official patches newer than the ins
   assert.deepEqual(line(first, CRAZY), line(view, CRAZY));
 });
 
-test('notes source: versions match by value, one entry per version, odd notes are skipped', () => {
+test('notes source: a note counts under an official version text as written, one entry per version, odd notes are skipped', () => {
   const state = notesState([
     null, 'x', 7,
     { version: 1.056, date: null, text: 'number as version' },
     note('Latest', 'not a version'),
-    note('v1.56', '   '), // no text
-    { version: '1.056', date: null, text: 9 },
-    note('v01.056.000.000', 'First of this version.', ''),
-    note('1.056', 'Second of this version.', '2026-11-03'),
-    note('01.52', 'Fixed crashes.', 20261001),
+    note('01.056.000', '   '), // no text
+    { version: '01.056.000', date: null, text: 9 },
+    // equal by value, written another way: not the official text, not shown
+    note('v01.056.000.000', 'Another way to write it.', ''),
+    note('1.056', 'Another way to write it.'),
+    note('01.056.000', 'First of this version.', ''),
+    note('01.056.000', 'Second of this version.', '2026-11-03'),
+    note('01.052.000', 'Fixed crashes.', 20261001),
   ]);
   // a needed firmware above the console's is the official line's business
   state.titles[TITLE_ID][PROSPERO.id].patches = patches('14.00.00.01');
@@ -912,13 +921,13 @@ test('notes source: never, error, no-data, ok and stale', () => {
 
   assert.deepEqual(lineState(run(undefined)), ['never', false, 0]);
   assert.deepEqual(lineState(run([])), ['no-data', false, 0]);
-  assert.deepEqual(lineState(run([note('1.041'), note('1.060')])), ['no-data', false, 0]); // checked, nothing matches
-  assert.deepEqual(lineState(run([note('1.056')])), ['ok', false, 1]);
+  assert.deepEqual(lineState(run([note('01.041.000'), note('1.060')])), ['no-data', false, 0]); // checked, nothing matches
+  assert.deepEqual(lineState(run([note('01.056.000')])), ['ok', false, 1]);
   // a failed check
   assert.deepEqual(lineState(run(null, { okAt: 0, error: 'status 403' })), ['error', false, 0]);
   assert.deepEqual(lineState(run([], { error: 'status 403' })), ['error', false, 0]);
-  assert.deepEqual(lineState(run([note('1.056')], { checkedAt: 9000, error: 'timeout' })), ['ok', true, 1]);
-  assert.deepEqual(lineState(run([note('1.041')], { checkedAt: 9000, error: 'timeout' })), ['no-data', true, 0]); // old notes, none for a newer patch
+  assert.deepEqual(lineState(run([note('01.056.000')], { checkedAt: 9000, error: 'timeout' })), ['ok', true, 1]);
+  assert.deepEqual(lineState(run([note('01.041.000')], { checkedAt: 9000, error: 'timeout' })), ['no-data', true, 0]); // old notes, none for a newer patch
   // odd stored data
   const odd = notesState(undefined);
   odd.titles[TITLE_ID][CRAZY.id] = 'junk';
@@ -928,7 +937,7 @@ test('notes source: never, error, no-data, ok and stale', () => {
 });
 
 test('notes source: no line when the title has no newer official patch', () => {
-  const notes = [note('1.041'), note('1.052'), note('1.056'), note('1.060')];
+  const notes = [note('01.041.000'), note('01.052.000'), note('01.056.000'), note('1.060')];
   const sources = SOURCES.concat([CRAZY]);
   const ids = (view) => view.lines.map((l) => l.sourceId);
   const others = [BLACKBOX.id, OVERDRIVE.id, PROSPERO.id];
@@ -965,9 +974,9 @@ test('notes source: never part of the status, the versions or the age of a game'
   };
   const cases = [
     notesState(undefined), // never checked: must not read as "not all sources checked"
-    notesState([note('1.056'), note('1.052'), note('9.999', 'far ahead')]),
-    notesState([note('1.056')], { checkedAt: 1, okAt: 1 }), // older than every other source
-    notesState([note('1.056')], { checkedAt: 9000, okAt: 0, error: 'timeout' }),
+    notesState([note('01.056.000'), note('01.052.000'), note('9.999', 'far ahead')]),
+    notesState([note('01.056.000')], { checkedAt: 1, okAt: 1 }), // older than every other source
+    notesState([note('01.056.000')], { checkedAt: 9000, okAt: 0, error: 'timeout' }),
     notesState([], { okAt: 0, error: 'timeout' }),
   ];
   for (const installedVersion of ['01.041.000', '01.056.000', '00.900', null]) {
@@ -988,7 +997,7 @@ test('notes source: never part of the status, the versions or the age of a game'
   assert.equal(alone.bestStoreVersion, null);
   assert.equal(alone.latestOfficial, null);
   assert.equal(alone.latestInstallable, null);
-  const view = computeGame(title(), notesState([note('9.999'), note('1.056')]), SOURCES.concat([CRAZY]), NOTES_ADAPTERS, FIRMWARE);
+  const view = computeGame(title(), notesState([note('9.999'), note('01.056.000')]), SOURCES.concat([CRAZY]), NOTES_ADAPTERS, FIRMWARE);
   assert.equal(view.status, 'official-not-listed');
   assert.equal(view.bestStoreVersion, 'v01.041');
   assert.equal(view.latestOfficial, '01.056.000');
@@ -1077,4 +1086,71 @@ test('a title with 150 patches and 40 store releases: 200 calls take well under 
   for (let i = 0; i < 200; i++) computeGame(installed, state, sources, ADAPTERS, FIRMWARE);
   const took = performance.now() - start;
   assert.ok(took < 1000, `200 calls took ${Math.round(took)} ms`);
+});
+
+// ---------------------------------------------------------------- two patch-notes sources
+
+const MP1ST = { id: 'notes-mp1st', type: 'mp1st-notes', enabled: true, url: 'http://g.invalid/', intervalMinutes: 1440 };
+const TWO_NOTES_ADAPTERS = Object.assign({}, NOTES_ADAPTERS, {
+  'mp1st-notes': { mode: 'title', kind: 'notes', needsOfficialNewer: true, appliesTo: (t) => t.platform === 'ps5' || t.platform === 'ps4' },
+});
+
+test('notes sources: a version both have a text for is shown once, the longer text, the source listed first among equals', () => {
+  const state = notesState([note('01.056.000', 'Short text.'), note('01.052.000', 'Fixed crashes in the second act.')]);
+  state.titles[TITLE_ID][MP1ST.id] = { checkedAt: 5000, okAt: 5000, notes: [note('01.056.000', 'A longer text about the new mode.'), note('01.041.000', 'Installed already.')] };
+  const view = computeGame(title(), state, SOURCES.concat([CRAZY, MP1ST]), TWO_NOTES_ADAPTERS, FIRMWARE);
+
+  assert.deepEqual(line(view, CRAZY).entries, [noteEntry('01.052.000', 'Fixed crashes in the second act.', null)]);
+  assert.deepEqual(line(view, MP1ST), { sourceId: MP1ST.id, kind: 'notes', state: 'ok', stale: false, entries: [noteEntry('01.056.000', 'A longer text about the new mode.', null)] });
+
+  // Texts of one length: the source listed first. A line that loses every note to the other is left out.
+  const tie = notesState([note('01.056.000', 'Same length A.')]);
+  tie.titles[TITLE_ID][MP1ST.id] = { checkedAt: 5000, okAt: 5000, notes: [note('01.056.000', 'Same length B.')] };
+  const ids = (view) => view.lines.filter((l) => l.kind === 'notes').map((l) => [l.sourceId, l.entries.map((e) => e.notes)]);
+  assert.deepEqual(ids(computeGame(title(), tie, SOURCES.concat([CRAZY, MP1ST]), TWO_NOTES_ADAPTERS, FIRMWARE)), [[CRAZY.id, ['Same length A.']]]);
+  assert.deepEqual(ids(computeGame(title(), tie, SOURCES.concat([MP1ST, CRAZY]), TWO_NOTES_ADAPTERS, FIRMWARE)), [[MP1ST.id, ['Same length B.']]]);
+
+  // A source with nothing for a newer version keeps its own line, as before.
+  const one = notesState([]);
+  one.titles[TITLE_ID][MP1ST.id] = { checkedAt: 5000, okAt: 5000, notes: [note('01.056.000')] };
+  const lines = computeGame(title(), one, SOURCES.concat([CRAZY, MP1ST]), TWO_NOTES_ADAPTERS, FIRMWARE).lines.filter((l) => l.kind === 'notes');
+  assert.deepEqual(lines.map((l) => [l.sourceId, l.state, l.entries.length]), [[CRAZY.id, 'no-data', 0], [MP1ST.id, 'ok', 1]]);
+  // A switched-off source shows nothing and takes nothing away.
+  const off = computeGame(title(), state, SOURCES.concat([CRAZY, Object.assign({}, MP1ST, { enabled: false })]), TWO_NOTES_ADAPTERS, FIRMWARE);
+  assert.deepEqual(ids(off), [[CRAZY.id, ['Short text.', 'Fixed crashes in the second act.']]]);
+});
+
+test('notes source: a note is never re-read against official versions that came out later', () => {
+  // A notes adapter stored a note under 01.000.002 (picked for a post titled "Update 1.02");
+  // 01.002.000 comes out later, before the notes are checked again: the note stays with 01.000.002.
+  const state = notesState([note('01.000.002', 'Notes of the second patch.')]);
+  state.titles[TITLE_ID][PROSPERO.id].patches = [
+    { version: '01.002.000', requiredFirmware: null, isLatest: true },
+    { version: '01.000.002', requiredFirmware: null, isLatest: false },
+    { version: '01.000.001', requiredFirmware: null, isLatest: false },
+  ];
+  const view = computeGame(title({ installedVersion: '01.000.001' }), state, SOURCES.concat([CRAZY]), NOTES_ADAPTERS, FIRMWARE);
+  assert.deepEqual(line(view, CRAZY).entries, [noteEntry('01.000.002', 'Notes of the second patch.', null)]);
+  const later = computeGame(title({ installedVersion: '01.000.002' }), state, SOURCES.concat([CRAZY]), NOTES_ADAPTERS, FIRMWARE);
+  assert.deepEqual(line(later, CRAZY), { sourceId: CRAZY.id, kind: 'notes', state: 'no-data', stale: false, entries: [] });
+});
+
+test('notes source: a note an older version stored under the post\'s own number is not shown, under any version', () => {
+  // Old caches hold the number as the post title wrote it ('1.02', '1.31', '1.014'). It may stand
+  // for another version than the one it was picked for, so it is shown under none until the next
+  // check of the source replaces it.
+  const old = [note('1.02', 'Picked for 01.000.002.'), note('1.31', 'Picked for 01.000.031.'), note('1.014', 'Picked for 01.014.000.')];
+  for (const failing of [false, true]) {
+    const state = notesState(old, failing ? { checkedAt: 9000, error: 'timeout' } : {});
+    state.titles[TITLE_ID][PROSPERO.id].patches = ['01.031.000', '01.014.000', '01.002.000', '01.000.031', '01.000.002', '01.000.001']
+      .map((version) => ({ version, requiredFirmware: null, isLatest: false }));
+    const view = computeGame(title({ installedVersion: '01.000.001' }), state, SOURCES.concat([CRAZY]), NOTES_ADAPTERS, FIRMWARE);
+    assert.deepEqual(line(view, CRAZY), { sourceId: CRAZY.id, kind: 'notes', state: 'no-data', stale: failing, entries: [] }, String(failing));
+  }
+  // A PS4 note in the official form shows, the short one does not.
+  const ps4 = notesState([note('01.20', 'PS4 form.'), note('1.19', 'Short.')]);
+  ps4.titles[TITLE_ID][PROSPERO.id].patches = ['01.20', '01.19', '01.10'].map((version) => ({ version, requiredFirmware: null, isLatest: false }));
+  const both = Object.assign({}, NOTES_ADAPTERS, { 'updatecrazy-notes': Object.assign({}, NOTES_ADAPTERS['updatecrazy-notes'], { appliesTo: () => true }) });
+  const view = computeGame(title({ installedVersion: '01.10' }), ps4, SOURCES.concat([CRAZY]), both, FIRMWARE);
+  assert.deepEqual(line(view, CRAZY).entries.map((e) => [e.version, e.notes]), [['01.20', 'PS4 form.']]);
 });

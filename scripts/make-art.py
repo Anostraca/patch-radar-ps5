@@ -7,6 +7,8 @@ Run it with the toolchain's Python, which has Pillow:
 
 Writes, always the same bytes for the same Pillow version (no clock, no random numbers, no network):
   app/sce_sys/icon0.png   512x512    home-screen tile
+  app/sce_sys/icon0.dds   512x512    the same tile in the DDS form retail titles ship for system UI
+                                     reads it: BC7_UNORM, DX10 header, one mip level, 262,292 bytes
   app/sce_sys/pic0.png    1920x1080  home-screen background
   app/sce_sys/pic1.png    1920x1080  splash shown until the first frame
   app/sce_sys/pic0.dds    3840x2160  the same two pictures as the home screen reads them:
@@ -14,6 +16,9 @@ Writes, always the same bytes for the same Pillow version (no clock, no random n
   app/assets/background.png  1280x720   what the app draws behind its panels; half the render size,
                                         the app holds it unpacked (3.7 MB) and the console scales it
   app/assets/mark.png        80x80      the dial beside the app's name in its header
+  app/assets/buttons/*.png   36 high    the controller buttons beside the hints: triangle, circle,
+                                        cross and square (36x36), l1, r1, l2 and r2 (60x36),
+                                        dpad-lr (36x36): the directional pad, left and right arm lit
 
 The fonts are the Chakra Petch files in app/assets. A picture is drawn once at 3840x2160 and scaled
 down for the PNG, so the PNG and the DDS show the same thing.
@@ -47,6 +52,11 @@ NAME = "PATCH RADAR"
 TAGLINE = "KNOW WHERE NEWER VERSIONS ARE"
 
 SUPERSAMPLE = 2  # shapes are drawn at twice the size and scaled down: smooth edges
+BUTTON_HEIGHT = 36  # render pixels: 18 on screen, the height of a line of hints
+BUTTON_WIDE = 60  # a shoulder button with its name
+BUTTON_SUPERSAMPLE = 8
+BUTTON_FRAME_ALPHA = 0.6  # the ring or frame around a symbol, dimmer than the symbol
+BUTTON_STROKE = 2.75  # a symbol's line: cross and circle stay apart at half this size
 MIN_PSNR_DB = 40.0  # a decoded DDS must be at least this close to its picture
 
 
@@ -175,6 +185,87 @@ def mark():
     wedge(canvas, 20, 20, 18, 270, 330, 0.35)
     disc(canvas, 28, 13, 3, AMBER)
     return canvas.image
+
+
+def button(width, shapes):
+    """One button picture, light on transparent. `shapes(frame, symbol, k)` draws on two masks at k
+    times the size: the frame comes out dimmer than the symbol."""
+    k = BUTTON_SUPERSAMPLE
+    large = (width * k, BUTTON_HEIGHT * k)
+    frame, symbol = Image.new("L", large, 0), Image.new("L", large, 0)
+    shapes(ImageDraw.Draw(frame), ImageDraw.Draw(symbol), k)
+    alpha = ImageChops.lighter(frame.point(lambda level: round(level * BUTTON_FRAME_ALPHA)), symbol)
+    image = Image.new("RGBA", (width, BUTTON_HEIGHT), TEXT + (0,))
+    image.putalpha(alpha.resize((width, BUTTON_HEIGHT), Image.LANCZOS))
+    return image
+
+
+def face_button(symbol_shape):
+    """A face button as a pad shows it: a thin ring with the symbol inside, from plain geometry."""
+    def shapes(frame, symbol, k):
+        frame.ellipse((1 * k, 1 * k, 35 * k, 35 * k), outline=255, width=2 * k)
+        symbol_shape(symbol, k, round(BUTTON_STROKE * k))
+    return button(BUTTON_HEIGHT, shapes)
+
+
+def scaled(points, k):
+    return [(x * k, y * k) for x, y in points]
+
+
+def triangle_shape(d, k, stroke):
+    corners = [(18, 8.6), (27.1, 24.4), (8.9, 24.4)]
+    d.line(scaled(corners + corners[:2], k), fill=255, width=stroke, joint="curve")
+
+
+def circle_shape(d, k, stroke):
+    d.ellipse((9.75 * k, 9.75 * k, 26.25 * k, 26.25 * k), outline=255, width=stroke)
+
+
+def cross_shape(d, k, stroke):
+    d.line(scaled([(11.25, 11.25), (24.75, 24.75)], k), fill=255, width=stroke)
+    d.line(scaled([(24.75, 11.25), (11.25, 24.75)], k), fill=255, width=stroke)
+
+
+def square_shape(d, k, stroke):
+    d.rectangle((10.5 * k, 10.5 * k, 25.5 * k, 25.5 * k), outline=255, width=stroke)
+
+
+def shoulder_button(name):
+    """A shoulder button or trigger: its name in a rounded frame."""
+    def shapes(frame, symbol, k):
+        frame.rounded_rectangle((1 * k, 3 * k, (BUTTON_WIDE - 1) * k, 33 * k), radius=9 * k, outline=255, width=2 * k)
+        font = ImageFont.truetype(str(FONT_BOLD), 21 * k)
+        left, top, right, bottom = font.getbbox(name, anchor="ls")
+        x = (BUTTON_WIDE * k - (left + right)) / 2
+        y = (BUTTON_HEIGHT * k - (top + bottom)) / 2
+        symbol.text((x, y), name, font=font, fill=255, anchor="ls")
+    return button(BUTTON_WIDE, shapes)
+
+
+DPAD = [(13, 3), (23, 3), (23, 13), (33, 13), (33, 23), (23, 23), (23, 33), (13, 33), (13, 23), (3, 23), (3, 13), (13, 13)]
+DPAD_ARMS = {"left": (3, 13, 13, 23), "right": (23, 13, 33, 23)}
+
+
+def dpad_button(directions):
+    """The directional pad as a plus-shaped outline, with the arms to press filled."""
+    def shapes(frame, symbol, k):
+        frame.line(scaled(DPAD + DPAD[:2], k), fill=255, width=2 * k, joint="curve")
+        for direction in directions:
+            left, top, right, bottom = DPAD_ARMS[direction]
+            symbol.rectangle(((left - 1) * k, (top - 1) * k, (right + 1) * k, (bottom + 1) * k), fill=255)
+    return button(BUTTON_HEIGHT, shapes)
+
+
+def buttons():
+    """File name without the extension -> picture, for every button the app names."""
+    pictures = {
+        "triangle": face_button(triangle_shape), "circle": face_button(circle_shape),
+        "cross": face_button(cross_shape), "square": face_button(square_shape),
+    }
+    for name in ("L1", "R1", "L2", "R2"):
+        pictures[name.lower()] = shoulder_button(name)
+    pictures["dpad-lr"] = dpad_button(("left", "right"))
+    return pictures
 
 
 def backdrop(size, unit, cx, cy, r, grid_step, grid_alpha, dim=1.0, marks=True):
@@ -311,10 +402,8 @@ def psnr(a, b):
     return 99.0 if mean == 0 else 10 * math.log10(255 * 255 / mean)
 
 
-def write_backgrounds(name, picture):
-    """<name>.png at 1920x1080 and <name>.dds at 3840x2160, the DDS checked against the picture."""
-    picture.resize((1920, 1080), Image.LANCZOS).save(SCE_SYS / f"{name}.png", optimize=True)
-    path = SCE_SYS / f"{name}.dds"
+def write_dds(path, picture):
+    """`picture` as a DDS at `path`, decoded again and checked against it: (PSNR, largest step)."""
     path.write_bytes(dds(picture))
     with Image.open(path) as decoded:
         decoded.load()
@@ -325,6 +414,14 @@ def write_backgrounds(name, picture):
         worst = max(high for _, high in ImageChops.difference(decoded.convert("RGB"), picture).getextrema())
     if alpha != (255, 255) or close < MIN_PSNR_DB:
         die(f"{path.name}: decoded picture differs (PSNR {close:.1f} dB, alpha {alpha})")
+    return close, worst
+
+
+def write_backgrounds(name, picture):
+    """<name>.png at 1920x1080 and <name>.dds at 3840x2160, the DDS checked against the picture."""
+    picture.resize((1920, 1080), Image.LANCZOS).save(SCE_SYS / f"{name}.png", optimize=True)
+    path = SCE_SYS / f"{name}.dds"
+    close, worst = write_dds(path, picture)
     print(f"  {name}.png 1920x1080, {name}.dds 3840x2160 BC7 ({path.stat().st_size} bytes; decoded: PSNR {close:.1f} dB, largest step {worst})")
 
 
@@ -333,13 +430,21 @@ def main():
         if not font.is_file():
             die(f"{font} is missing")
     SCE_SYS.mkdir(parents=True, exist_ok=True)
-    icon().save(SCE_SYS / "icon0.png", optimize=True)
-    print("  icon0.png 512x512")
+    tile = icon()
+    tile.save(SCE_SYS / "icon0.png", optimize=True)
+    path = SCE_SYS / "icon0.dds"
+    close, worst = write_dds(path, tile)
+    print(f"  icon0.png 512x512, icon0.dds 512x512 BC7 ({path.stat().st_size} bytes; decoded: PSNR {close:.1f} dB, largest step {worst})")
     write_backgrounds("pic0", home((3840, 2160)))
     write_backgrounds("pic1", splash((3840, 2160)))
     app_background((1280, 720)).save(ASSETS / "background.png", optimize=True)
     mark().save(ASSETS / "mark.png", optimize=True)
     print("  app/assets/background.png 1280x720, app/assets/mark.png 80x80")
+    (ASSETS / "buttons").mkdir(exist_ok=True)
+    pictures = buttons()
+    for name, picture in pictures.items():
+        picture.save(ASSETS / "buttons" / f"{name}.png", optimize=True)
+    print(f"  app/assets/buttons: {', '.join(f'{name} {p.width}x{p.height}' for name, p in pictures.items())}")
 
 
 if __name__ == "__main__":

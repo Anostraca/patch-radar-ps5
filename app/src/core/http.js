@@ -19,6 +19,17 @@
 // like every other that was sent while several were allowed, is asked once more when its turn
 // comes. Only a request that was asked twice, or sent alone, makes its host a dead one.
 //
+// A host can be given a pace of its own (pace): one request at a time and at least so many ms
+// between two starts, in every run. That is for a source that reads a site page by page. For
+// such a host "one at a time" holds in the native layer too: a request the client gave up on
+// keeps the host's slot until it has really left the native layer, however long the abort takes,
+// and pacedSettleMs at the most (so a lost callback cannot block the host for good). The other
+// hosts get its slot among all requests back after abortSettleMs, as always.
+//
+// The native layer follows redirects by itself, to any host. A caller that must stay on the
+// address it asked for passes followRedirects: false and gets the 3xx answer; the answer's `url`
+// (when the native layer states one) is the address the answer came from.
+//
 // stats() counts what the run did on the wire, by host name only, to tell real overlap from a
 // native layer that takes one at a time.
 
@@ -86,11 +97,12 @@ const SLOW_DOWN_STATUS = [429, 503];
 
 export function createHttpClient({
   request, now, setTimeout, clearTimeout, timeoutMs = 15000, abortSettleMs = 2000,
-  maxInFlight = 4, maxPerHost = 2, hostStartGapMs = 250, slowGapMs = 1000,
+  maxInFlight = 4, maxPerHost = 2, hostStartGapMs = 250, slowGapMs = 1000, pacedSettleMs = 30000,
 }) {
   const hosts = new Map(); // name → {name, queue, inFlight, lastStart, lastEnd}
   const dead = new Set(); // hosts given up on in this run
   const slow = new Set(); // hosts that asked to slow down in this run
+  const paced = new Map(); // host → ms between two starts, one request at a time; kept over runs
   let inFlight = 0; // requests holding a native slot, the given-up ones that have not landed included
   let width = maxInFlight; // how many may hold a slot: 1 once a request got no answer among several
   let open = 0; // requests sent and neither answered, failed nor given up on
@@ -144,10 +156,15 @@ export function createHttpClient({
   // requests has to end first. A clock that jumped back does not stall the host.
   function waitOf(host, t) {
     const slowed = slow.has(host.name);
-    if (host.inFlight >= (slowed ? 1 : maxPerHost)) return Infinity;
-    const since = slowed ? host.lastEnd : host.lastStart;
+    const pace = paced.get(host.name);
+    if (host.inFlight >= (slowed || pace !== undefined ? 1 : maxPerHost)) return Infinity;
+    const sinceStart = left(host.lastStart, pace === undefined ? hostStartGapMs : pace, t);
+    return slowed ? Math.max(sinceStart, left(host.lastEnd, slowGapMs, t)) : sinceStart;
+  }
+
+  // What is left of a gap that began at `since`.
+  function left(since, gap, t) {
     if (since === null) return 0;
-    const gap = slowed ? slowGapMs : hostStartGapMs;
     const passed = t - since;
     return passed < 0 || passed >= gap ? 0 : gap - passed;
   }
@@ -236,23 +253,33 @@ export function createHttpClient({
     const wide = width > 1; // sent while several may be under way
     let settled = false; // over for the caller: answered, failed or given up on
     let freed = false;
+    let hostFreed = false;
     let landed = false; // `request` itself resolved or rejected
     let held = false; // given up on, still in the native layer
     let retry = false; // to be asked once more when the slot is free
     let timer = null;
     let fallback = null;
+    let hostFallback = null;
     host.inFlight += 1;
     inFlight += 1;
     const sentAt = now();
     host.lastStart = sentAt;
     sent();
 
-    const free = () => {
-      if (freed) return;
-      freed = true;
+    // The host's own slot goes back, and with it the request may be asked once more.
+    const freeHost = () => {
+      if (hostFreed) return;
+      hostFreed = true;
       host.inFlight -= 1;
-      inFlight -= 1;
       if (retry) again(host, job);
+    };
+    // The slot among all requests goes back; the host's own too, unless it is to be kept.
+    const free = keepHost => {
+      if (!freed) {
+        freed = true;
+        inFlight -= 1;
+      }
+      if (keepHost !== true) freeHost();
       pump();
     };
     const close = timedOut => {
@@ -294,7 +321,15 @@ export function createHttpClient({
         free();
       } else {
         held = true;
-        fallback = setTimeout(free, abortSettleMs);
+        if (paced.has(host.name)) {
+          // A paced host is promised one request at a time on the wire: its own slot waits for
+          // the native request itself, far longer than the slot among all requests does (the
+          // other hosts are not held up by it).
+          fallback = setTimeout(() => free(true), abortSettleMs);
+          hostFallback = setTimeout(free, Math.max(pacedSettleMs, abortSettleMs));
+        } else {
+          fallback = setTimeout(free, abortSettleMs);
+        }
       }
     }, job.timeoutMs);
 
@@ -302,6 +337,7 @@ export function createHttpClient({
       landed = true;
       if (held) {
         clearTimeout(fallback);
+        if (hostFallback !== null) clearTimeout(hostFallback);
         free();
       }
     };
@@ -313,16 +349,21 @@ export function createHttpClient({
       const text = await response.text();
       // The host asks for less: it is slowed before the slot goes to the next request.
       if (!settled && SLOW_DOWN_STATUS.indexOf(response.status) >= 0) slow.add(host.name);
-      if (settle(null, {status: response.status, headers: response.headers || {}, text})) free();
+      const answer = {status: response.status, headers: response.headers || {}, text};
+      // The address the answer came from, when the native layer says so.
+      if (typeof response.url === 'string' && response.url !== '') answer.url = response.url;
+      if (settle(null, answer)) free();
     }).catch(fail);
   }
 
   // `wait` is a request's own give-up time (a large catalog needs longer than the default).
-  function send(method, url, {headers, body, maxBytes, timeoutMs: wait} = {}) {
+  function send(method, url, {headers, body, maxBytes, timeoutMs: wait, followRedirects} = {}) {
     const options = {method};
     if (headers !== undefined) options.headers = headers;
     if (body !== undefined) options.body = body;
     if (maxBytes !== undefined) options.maxBytes = maxBytes;
+    // Http.request's own option (a boolean, true when left out). Only "do not follow" is passed on.
+    if (followRedirects === false) options.followRedirects = false;
     return new Promise((resolve, reject) => {
       const name = hostOf(url);
       if (dead.has(name)) {
@@ -341,11 +382,11 @@ export function createHttpClient({
   }
 
   return {
-    get(url, {headers, maxBytes, timeoutMs} = {}) {
-      return send('GET', url, {headers, maxBytes, timeoutMs});
+    get(url, {headers, maxBytes, timeoutMs, followRedirects} = {}) {
+      return send('GET', url, {headers, maxBytes, timeoutMs, followRedirects});
     },
-    post(url, {headers, body, maxBytes, timeoutMs} = {}) {
-      return send('POST', url, {headers, body, maxBytes, timeoutMs});
+    post(url, {headers, body, maxBytes, timeoutMs, followRedirects} = {}) {
+      return send('POST', url, {headers, body, maxBytes, timeoutMs, followRedirects});
     },
     /** Start of a refresh run: every host gets a new chance, at full speed, several at a time. */
     resetRun() {
@@ -355,10 +396,19 @@ export function createHttpClient({
       seen = newStats();
       busySince = now();
       for (const host of hosts.values()) {
-        host.lastStart = null;
+        if (!paced.has(host.name)) host.lastStart = null; // a host with a pace of its own keeps it over runs
         host.lastEnd = null;
       }
       pump();
+    },
+    /**
+     * From now on this host (a name or a URL) gets one request at a time, with at least gapMs
+     * between two starts. Stays over runs; a gapMs that is not a positive number takes it back.
+     */
+    pace(host, gapMs) {
+      const name = hostOf(host);
+      if (typeof gapMs === 'number' && gapMs > 0 && gapMs < Infinity) paced.set(name, gapMs);
+      else paced.delete(name);
     },
     /** For the rest of the run this host (a name or a URL) gets one request at a time, slowGapMs apart. */
     slowDown(host) {

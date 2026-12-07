@@ -30,6 +30,10 @@ An adapter lives in `app/src/core/sources/`, is registered in `index.js` and is 
   cleaner in `app/src/core/formats.js`. Link fields are never copied; a link hidden in a kept
   field must not survive.
 - It must not store URLs, page keys or other tokens, and its error texts must not quote links.
+  The one exception is a listing-crawl adapter, which may keep the path (no host, no query) of
+  a matched game's page on its own site; that path is never shown, logged or exported.
+- A source is only added if the pages it needs are open to automated clients per the site's
+  robots.txt, and its lookups stay on those paths.
 - It sends requests only to its own source URL and gives up like the others (size cap, time
   limit); a site that refuses it is shown as unavailable.
 - A new default source needs a short justification in the pull request and a row in the

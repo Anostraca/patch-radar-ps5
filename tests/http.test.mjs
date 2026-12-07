@@ -1191,9 +1191,9 @@ test('slowDown takes a URL as well, waits for requests under way, and resetRun u
   assert.equal(calls.length, 5);
 });
 
-test('get, post, resetRun, deadHosts, slowDown, slowedHosts, isSerial and stats are the whole client', () => {
+test('get, post, resetRun, deadHosts, slowDown, slowedHosts, isSerial, pace and stats are the whole client', () => {
   const {client} = setup();
-  assert.deepEqual(Object.keys(client).sort(), ['deadHosts', 'get', 'isSerial', 'post', 'resetRun', 'slowDown', 'slowedHosts', 'stats']);
+  assert.deepEqual(Object.keys(client).sort(), ['deadHosts', 'get', 'isSerial', 'pace', 'post', 'resetRun', 'slowDown', 'slowedHosts', 'stats']);
 });
 
 test('stats: requests, most at once, time with something under way, summed latency, and per host count, average, longest and timeouts', async () => {
@@ -1317,4 +1317,150 @@ test('an answer with status 429 or 503 slows its host down by itself, whoever as
     await clock.advance(250);
     assert.equal(calls.length, 2, String(status));
   }
+});
+
+test('pace: the host gets one request at a time and at least gapMs between two starts, in every run; other hosts keep their pace', async () => {
+  const {clock, calls, client} = setup();
+  client.pace('https://Site.example/category/x/', 1000);
+  const starts = [];
+  const seen = () => {
+    for (let i = starts.length; i < calls.length; i++) starts.push(`${calls[i].url.replace('https://', '')}@${clock.now()}`);
+    return starts;
+  };
+  for (let i = 1; i <= 4; i++) outcome(client.get(`https://site.example/${i}`));
+  outcome(client.get('https://other.example/1'));
+  outcome(client.get('https://other.example/2'));
+  await clock.advance(0);
+  assert.deepEqual(seen(), ['site.example/1@0', 'other.example/1@0']);
+  await clock.advance(250);
+  assert.deepEqual(seen().slice(2), ['other.example/2@250']);
+  await clock.advance(5000);
+  assert.equal(calls.length, 3); // one at a time, however long the first takes
+  calls[0].resolve(response());
+  await clock.advance(0);
+  assert.deepEqual(seen().slice(3), ['site.example/2@5250']); // more than a second after the first start: at once
+  calls[3].resolve(response());
+  await clock.advance(999);
+  assert.equal(calls.length, 4); // answered at once, but two starts are a second apart
+  await clock.advance(1);
+  assert.deepEqual(seen().slice(4), ['site.example/3@6250']);
+  assert.deepEqual(client.slowedHosts(), []); // a pace is not a "slow down" from the host
+
+  // a "slow down" answer on top of it: also a second after the answer
+  await clock.advance(1500);
+  calls[4].resolve(response(429, ''));
+  await clock.advance(999);
+  assert.equal(calls.length, 5);
+  await clock.advance(1);
+  assert.deepEqual(seen().slice(5), ['site.example/4@8750']);
+  calls[5].resolve(response());
+  await clock.advance(0);
+
+  // the next run: still one at a time, and still a second after the last start of the run before
+  client.resetRun();
+  outcome(client.get('https://site.example/5'));
+  outcome(client.get('https://site.example/6'));
+  await clock.advance(999);
+  assert.equal(calls.length, 6);
+  await clock.advance(1);
+  assert.deepEqual(seen().slice(6), ['site.example/5@9750']);
+  calls[6].resolve(response());
+  await clock.advance(1000);
+  assert.deepEqual(seen().slice(7), ['site.example/6@10750']);
+
+  // taken back: the ordinary limits again
+  calls[7].resolve(response());
+  client.pace('site.example', 0);
+  outcome(client.get('https://site.example/7'));
+  outcome(client.get('https://site.example/8'));
+  await clock.advance(250);
+  assert.deepEqual(seen().slice(8), ['site.example/7@11000']);
+  await clock.advance(250);
+  assert.deepEqual(seen().slice(9), ['site.example/8@11250']); // two under way, 250 ms apart
+});
+
+// ---------------------------------------------------------------- redirects
+
+test('followRedirects: only "do not follow" is passed on, as the boolean Http.request reads; the answer says where it came from', async () => {
+  const {clock, calls, client} = setup();
+  const kept = outcome(client.get('https://a.example/1', {headers: {}, maxBytes: 100, followRedirects: false}));
+  const posted = outcome(client.post('https://b.example/1', {body: 'x', followRedirects: false}));
+  const usual = outcome(client.get('https://c.example/1', {followRedirects: true}));
+  const odd = outcome(client.get('https://d.example/1', {followRedirects: 'no'}));
+  await clock.advance(0);
+  const sent = calls.map(call => {
+    const {signal, ...options} = call.options;
+    return options;
+  });
+  assert.deepEqual(sent, [
+    {method: 'GET', headers: {}, maxBytes: 100, followRedirects: false},
+    {method: 'POST', body: 'x', followRedirects: false},
+    {method: 'GET'}, // the native default (follow) is left alone
+    {method: 'GET'}, // anything but false is not passed: the native layer refuses a non-boolean
+  ]);
+
+  // the 3xx comes back as an answer, with the address it came from when the native layer states it
+  calls[0].resolve({status: 301, headers: {location: 'https://elsewhere.example/x'}, url: 'https://a.example/1', text: async () => ''});
+  calls[2].resolve(response(200, 'body'));
+  calls[3].resolve({status: 200, headers: {}, url: '', text: async () => 'body'});
+  await clock.advance(0);
+  assert.deepEqual(kept.value, {status: 301, headers: {location: 'https://elsewhere.example/x'}, text: '', url: 'https://a.example/1'});
+  assert.deepEqual(usual.value, {status: 200, headers: {}, text: 'body'});
+  assert.deepEqual(odd.value, {status: 200, headers: {}, text: 'body'});
+  assert.equal(posted.done, false);
+});
+
+// ---------------------------------------------------------------- pace: one at a time in the native layer too
+
+test('pace: a request given up on keeps the paced host\'s slot until it has left the native layer, not just for the usual two seconds', async () => {
+  // Reviewer's case: after a give-up the slot was freed two seconds later while the native
+  // request could still be running, so the paced host had two requests under way.
+  const {clock, calls, client} = setup();
+  client.pace('site.example', 1000);
+  const first = outcome(client.get('https://site.example/1'));
+  const second = outcome(client.get('https://site.example/2'));
+  outcome(client.get('https://other.example/1'));
+  await clock.advance(0);
+  assert.deepEqual(calls.map(call => call.url), ['https://site.example/1', 'https://other.example/1']);
+  calls[1].resolve(response());
+  await clock.advance(15000); // no answer: given up, to be asked once more
+  assert.equal(calls[0].options.signal.aborted, true);
+  await clock.advance(5000); // far beyond the two seconds any other host waits
+  assert.equal(calls.length, 2, 'the aborted request is still in the native layer: nothing else goes to the host');
+  calls[0].reject(new Error('Http.request: cancelled')); // now it has left
+  await clock.advance(0);
+  assert.deepEqual(calls.slice(2).map(call => call.url), ['https://site.example/1']);
+  calls[2].resolve(response(200, 'late'));
+  await clock.advance(1000);
+  assert.equal(first.value.text, 'late');
+  assert.deepEqual(calls.slice(3).map(call => call.url), ['https://site.example/2']);
+  calls[3].resolve(response());
+  await clock.advance(0);
+  assert.equal(second.done, true);
+  assert.deepEqual(client.deadHosts(), []);
+});
+
+test('pace: a give-up that never leaves the native layer frees the paced host after pacedSettleMs; other hosts wait two seconds as before', async () => {
+  const {clock, calls, client} = setup();
+  client.pace('site.example', 1000);
+  outcome(client.get('https://site.example/1'));
+  outcome(client.get('https://plain.example/1'));
+  await clock.advance(15000); // both given up; neither ever lands
+  assert.equal(calls.length, 2);
+  await clock.advance(2000);
+  assert.deepEqual(calls.slice(2).map(call => call.url), ['https://plain.example/1'], 'an ordinary host: the usual wait');
+  calls[2].resolve(response());
+  await clock.advance(27999);
+  assert.equal(calls.length, 3, 'the paced host still waits for its request to land');
+  await clock.advance(1);
+  assert.deepEqual(calls.slice(3).map(call => call.url), ['https://site.example/1'], '30 s after the give-up at the latest');
+
+  // the bound can be set
+  const short = setup({pacedSettleMs: 5000});
+  short.client.pace('site.example', 1000);
+  outcome(short.client.get('https://site.example/1'));
+  await short.clock.advance(15000 + 4999);
+  assert.equal(short.calls.length, 1);
+  await short.clock.advance(1);
+  assert.equal(short.calls.length, 2);
 });

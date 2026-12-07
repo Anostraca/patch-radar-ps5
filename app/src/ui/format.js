@@ -8,6 +8,7 @@
 // goes there passes through plainAscii as well.
 
 import {parseVersion, compareVersions, parseFirmware} from '../core/version.js';
+import {ANY_FORMAT, formatKeys} from './model.js';
 
 const MINUTE_MS = 60000;
 const HOUR_MS = 60 * MINUTE_MS;
@@ -18,10 +19,16 @@ const DEFAULT_CLIP_BYTES = 200;
 const ELLIPSIS = '...';
 
 const MAX_ENTRIES_PER_SOURCE = 3;
-const NOTES_LINES = 3;
-const NOTES_MIN_LINES = 2;
-const NOTES_HEAD_UNITS = 2; // what the rule and heading over a note take, in table rows
-const NOTE_LINE_CHARS = 80; // what the detail pane shows of a line of running text at its text size
+// The changelog is set closer than the tables. In sixths of a table row: what its rule and heading
+// take, and one of its rows (a version's line, a line of text, the closing line).
+const CHANGELOG_HEAD_SIXTHS = 9;
+const CHANGELOG_ROW_SIXTHS = 5;
+const CHANGELOG_ITEMS = 4; // lines of the newest version that has notes
+const CHANGELOG_OLDER_ITEMS = 2; // and of every older one
+const CHANGELOG_MIN_ITEMS = 2; // what the newest keeps when the tables want the room
+const CHANGELOG_LINE_CHARS = 76; // what the detail pane shows of a line of running text at its text size, after a bullet
+const CHANGELOG_LINE_BYTES = 240;
+const NOTES_CUT_AT = 200; // a notes source keeps this much of a text: one that long was cut
 const ROW_STATUS_CHARS = 23; // the most a list row's status holds: "1.041 -> 1.056 official", "-> 10.056 needs FW 14.00"
 const TILE_SUB_CHARS = 24; // the line under a tile's number
 // What fits after a store's version (`beside`, counted for a version of three groups, the widest)
@@ -43,13 +50,18 @@ const UNKNOWN_TEXT = 'unknown';
 const NO_SOURCES_TEXT = 'no sources';
 const SOURCE_STATE_TEXT = {never: 'not checked', error: 'unavailable', 'no-data': 'not listed', off: 'off'};
 const OFFICIAL_STATE_TEXT = {never: 'not checked', error: 'unavailable', 'no-data': 'no patches'};
-const NOTES_STATE_TEXT = {never: 'not checked yet', error: 'unavailable', 'no-data': 'nothing found'};
-const NOTES_HEADING = "What's new";
-const OFFICIAL_PREVIEW_TEXT = 'official preview';
+const CHANGELOG_HEADING = 'Changelog';
+const NO_NOTES_TEXT = {
+  never: 'Notes for the newer versions: not checked yet.',
+  error: 'Notes for the newer versions: unavailable.',
+  'no-data': 'No notes found for the newer versions.',
+};
+const OFFICIAL_TAG = 'official'; // on an official source's own preview of its patch notes
 const GAVE_UP_TEXT = 'gave up, retry later';
 const STALE_MARK = 'stale';
 const UNOFFICIAL_TAG = 'unofficial'; // on everything a source of kind 'notes' says
 const NOTES_ID_PREFIX = /^notes-/;
+const OFFICIAL_ID_PREFIX = /^official-/;
 
 // What a store source shows: how many of its entries, with or without its "+ n more" row, whether
 // an entry without a version is shown next to one that has a version, and whether a long note gets
@@ -147,6 +159,53 @@ export function ageText(ms, now) {
   return `${Math.floor(age / DAY_MS)} d ago`;
 }
 
+const MIN_UTC_OFFSET = -12 * 60; // minutes east of UTC: the westernmost zone
+const MAX_UTC_OFFSET = 14 * 60; // and the easternmost
+
+const isUtcOffset = minutes => Number.isInteger(minutes) && minutes >= MIN_UTC_OFFSET && minutes <= MAX_UTC_OFFSET;
+const two = number => (number < 10 ? `0${number}` : String(number));
+
+/**
+ * The console's offset from UTC in minutes east (60 in Prague in winter), or null when the host
+ * does not say. `info` is what DeviceInfo.get() gave. The runtime has no Date objects to ask
+ * (only Date.now()), so the offset comes from `utcOffsetMinutes` in the device information (added
+ * by the project's "utc offset" framework patch); without it the clock shows nothing.
+ */
+export function localOffsetMinutes(info) {
+  const minutes = info !== null && typeof info === 'object' ? info.utcOffsetMinutes : null;
+  return isUtcOffset(minutes) ? minutes : null;
+}
+
+/**
+ * Date and time as the header shows them, "2026-12-06  19:42": the instant `ms` (since 1970, UTC)
+ * on a clock `offsetMinutes` east of UTC. 24 hours, no seconds. Null without a usable offset or
+ * instant: no time rather than a wrong one. Summer time is the caller's business: it is in the offset.
+ * Computed with integers only (the runtime has no Date objects).
+ */
+export function clockText(ms, offsetMinutes) {
+  if (typeof ms !== 'number' || !Number.isFinite(ms) || !isUtcOffset(offsetMinutes)) return null;
+  const minutes = Math.floor(ms / MINUTE_MS) + offsetMinutes;
+  const days = Math.floor(minutes / (24 * 60));
+  const minuteOfDay = minutes - days * 24 * 60;
+  // Days since 1970-01-01 to a date of the Gregorian calendar, in 400-year eras that start on a 1 March.
+  const shifted = days + 719468;
+  const era = Math.floor(shifted / 146097);
+  const dayOfEra = shifted - era * 146097;
+  const yearOfEra = Math.floor((dayOfEra - Math.floor(dayOfEra / 1460) + Math.floor(dayOfEra / 36524) - Math.floor(dayOfEra / 146096)) / 365);
+  const dayOfYear = dayOfEra - (365 * yearOfEra + Math.floor(yearOfEra / 4) - Math.floor(yearOfEra / 100));
+  const monthFromMarch = Math.floor((5 * dayOfYear + 2) / 153);
+  const day = dayOfYear - Math.floor((153 * monthFromMarch + 2) / 5) + 1;
+  const month = monthFromMarch < 10 ? monthFromMarch + 3 : monthFromMarch - 9;
+  const year = yearOfEra + era * 400 + (month <= 2 ? 1 : 0);
+  return `${year}-${two(month)}-${two(day)}  ${two(Math.floor(minuteOfDay / 60))}:${two(minuteOfDay % 60)}`;
+}
+
+/** Milliseconds from `ms` until the minute changes (a whole minute when it just did): the wait of the minute tick. */
+export function msToNextMinute(ms) {
+  if (typeof ms !== 'number' || !Number.isFinite(ms)) return MINUTE_MS;
+  return MINUTE_MS - (ms - Math.floor(ms / MINUTE_MS) * MINUTE_MS);
+}
+
 /**
  * A version as it is drawn: "01.041.000" -> "1.041", "v01.052" -> "1.052", "03.000.005" -> "3.000.005".
  * No "v", no leading zero on the first group, no all-zero groups after the second; "?" when it is not a version.
@@ -206,8 +265,14 @@ function toVersion(game, version, tone, what) {
  * source has it, white with an amber "needs FW x" when this firmware cannot run it. Else a grey
  * "up to date" or "unknown".
  */
-export function rowStatus(game) {
+export function rowStatus(game, formatVersion = null) {
   if (game === null || typeof game !== 'object') return [part(UNKNOWN_TEXT, 'dim')];
+  // With the format filter on: the newest version in that format, which a store lists.
+  if (parseVersion(formatVersion) !== null) {
+    const firmware = firmwareNeededFor(game, 'store', formatVersion);
+    if (firmware) return toVersion(game, formatVersion, 'plain', part(`needs FW ${firmware}`, 'warn'));
+    return toVersion(game, formatVersion, 'update', null);
+  }
   switch (game.status) {
     case 'update-listed': {
       const firmware = firmwareNeededFor(game, 'store', game.bestStoreVersion);
@@ -231,6 +296,8 @@ const isEntry = entry => entry !== null && typeof entry === 'object';
 const textOf = value => (typeof value === 'string' ? displayName(value) : '');
 // For text drawn in the numeral face: it is baked with ASCII, the arrow, the middle dot and the ellipsis only.
 const plainAscii = text => text.replace(/[^\x20-\x7e\u00b7\u2192\u2026]/g, '?');
+// A text of several lines, each as textOf gives it.
+const plainNotes = value => (typeof value === 'string' ? value.split(/[\r\n]+/).map(textOf).filter(line => line !== '').join('\n') : '');
 
 // The official entries of every official source as one list, one per version, newest first. A
 // fact (size, date, notes, firmware) is the first one stated for the version.
@@ -241,58 +308,23 @@ function mergeOfficial(official) {
       if (!isEntry(entry) || parseVersion(entry.version) === null) continue;
       let found = merged.find(other => compareVersions(other.version, entry.version) === 0);
       if (!found) {
-        found = {version: entry.version, newer: false, needsFirmware: null, size: '', date: '', notes: ''};
+        found = {version: entry.version, newer: false, needsFirmware: null, size: '', date: '', notes: '', notesChars: null, notesShown: 0, notesSource: ''};
         merged.push(found);
       }
       if (entry.newer) found.newer = true;
       if (!found.needsFirmware && typeof entry.needsFirmware === 'string') found.needsFirmware = entry.needsFirmware;
       if (!found.size) found.size = textOf(entry.size);
       if (!found.date) found.date = textOf(entry.date);
-      if (!found.notes) found.notes = textOf(entry.notes);
+      if (!found.notes && plainNotes(entry.notes) !== '') {
+        found.notes = plainNotes(entry.notes);
+        // How long the whole text is, when what the source gives is only its start.
+        found.notesChars = Number.isSafeInteger(entry.notesChars) && entry.notesChars > entry.notes.length ? entry.notesChars : null;
+        found.notesShown = entry.notes.length;
+        found.notesSource = textOf(source.sourceId);
+      }
     }
   }
   return merged.sort((a, b) => compareVersions(b.version, a.version));
-}
-
-/**
- * The start of `text` on at most `maxLines` lines of at most `width` characters, broken at spaces;
- * the last line ends in "..." when text is left over. `shown` counts the characters of `text` on
- * the lines.
- */
-export function wrapPreview(text, width, maxLines) {
-  const words = (typeof text === 'string' ? text : '').split(' ').filter(word => word !== '');
-  const lines = [];
-  let shown = 0;
-  let gap = 0; // the space between the last word of the line before and the first of this one
-  let at = 0;
-  while (at < words.length && lines.length < maxLines) {
-    const rest = words.slice(at).join(' ');
-    if (rest.length <= width) {
-      lines.push(rest);
-      shown += gap + rest.length;
-      break;
-    }
-    const last = lines.length === maxLines - 1;
-    const limit = Math.max(1, last ? width - ELLIPSIS.length : width);
-    let current = '';
-    while (at < words.length) {
-      const next = current === '' ? words[at] : `${current} ${words[at]}`;
-      if (next.length > limit) break;
-      current = next;
-      at += 1;
-    }
-    shown += gap;
-    gap = 1;
-    if (current === '') {
-      // One word longer than a line: it goes on in the next one.
-      current = words[at].slice(0, limit);
-      words[at] = words[at].slice(limit);
-      gap = 0;
-    }
-    shown += current.length;
-    lines.push(last ? current + ELLIPSIS : current);
-  }
-  return {lines, shown};
 }
 
 // What a readout tile says under its number, as pieces {text, tone}.
@@ -387,27 +419,215 @@ function officialTable(newer, room) {
   return {heading: 'Official, newer than installed', mark: '', rows};
 }
 
-// What there is to say under "What's new": the official preview of the newest version that has
-// one, then one item per notes source (an unofficial site): its newest note, or why it has none.
-function notesItems(newer, notes) {
-  const items = [];
-  const previewed = newer.find(entry => entry.notes);
-  if (previewed) items.push({heading: `${NOTES_HEADING} in ${shortVersion(previewed.version)} · ${OFFICIAL_PREVIEW_TEXT}`, text: previewed.notes, mark: ''});
-  for (const source of notes) {
-    const name = textOf(source.sourceId).replace(NOTES_ID_PREFIX, '') || textOf(source.sourceId);
-    const mark = source.stale ? STALE_MARK : '';
-    const found = source.state === 'ok' ? list(source.entries).find(entry => isEntry(entry) && textOf(entry.notes) !== '') : undefined;
-    if (found) {
-      const version = parseVersion(found.version) !== null ? shortVersion(found.version) : clip(textOf(found.version), RAW_VERSION_BYTES);
-      items.push({heading: `${NOTES_HEADING} in ${version} · ${UNOFFICIAL_TAG} notes, ${name}`, text: textOf(found.notes), mark});
-    } else {
-      items.push({heading: `${NOTES_HEADING} · ${name}: ${NOTES_STATE_TEXT[source.state] || NOTES_STATE_TEXT['no-data']}`, text: '', mark});
-    }
+// ---------- changelog ----------
+
+// Words a line of patch notes opens with when it is one of a list of changes ("fixes a crash, adds
+// a mode and improves loading"), and what follows such a word when it is a thing instead ("fixes for").
+const NOTE_VERB = '(?:add(?:s|ed)|fix(?:es|ed)|improve[sd]|remove[sd]|update[sd]|introduce[sd]|brings|include[sd]|resolve[sd]|address(?:es|ed)'
+  + '|adjust(?:s|ed)|reduce[sd]|increase[sd]|change[sd]|tweak(?:s|ed)|enable[sd]|restore[sd]|rebalance[sd]|balance[sd]|optimi[sz]e[sd]'
+  + '|correct(?:s|ed)|polish(?:es|ed)|rework(?:s|ed)|unlock(?:s|ed)|implement(?:s|ed))';
+const NOT_A_THING = '(?!\\s+(?:for|to|and|in|on|of|from|is|are|were)\\b)';
+const LIST_START = new RegExp(`^${NOTE_VERB}\\b${NOT_A_THING}`, 'i');
+const LIST_BREAK = new RegExp(`(?:,\\s+(?:and\\s+)?|\\s+and\\s+)(?=(?:also\\s+)?${NOTE_VERB}\\b${NOT_A_THING})`, 'gi');
+// What says that a text was a list of bullets, and where the next one starts.
+const BULLET_START = /^\s*[-*•·]\s+/;
+const BULLET_BREAK = /\s+[-*•·]\s+/;
+const BLOCK_BREAK = /\s*(?:[\r\n]+|;|\s•\s)\s*/;
+const SENTENCE_END = /[.!?]\s+/g;
+const ABBREVIATION = /(?:^|[\s(])(?:e\.g|i\.e|vs|approx|incl|no|v)$/i;
+const STARTS_SENTENCE = /^[0-9"'([*•-]/;
+const CUT_MARK = /[\s,;]*(?:\.{3,}|…)\s*$/;
+// The word a third-person verb is: "adds", "fixes", "hides" - not "is", "has" or "notes".
+const DOES = '(?=[a-z]+s\\b)(?!(?:is|has|was|its|this|does|notes|details)\\b)';
+// Openings that carry nothing, each cut once, in this order: where the text is from, who released
+// what ("... has released update 1.04 today, and this adds" -> "adds"), and a subject that only
+// names the update ("The latest <game> patch 1.5.6 adds", "<game> update 1.04 fixes", "It also adds").
+const LEAD_INS = [
+  /^according to (?:the )?(?:official |full )?(?:patch |release )?notes,\s*/i,
+  new RegExp('^(?:as expected,\\s+)?[^.;:!?]{0,120}?\\b(?:has|have)\\s+(?:just\\s+|now\\s+)?(?:released|pushed out|rolled out|deployed|launched|dropped|put out)\\b'
+    + `(?:[^.;:!?]|\\.(?=\\d)){0,100}?,\\s+(?:and\\s+)?(?:this|it|which)\\s+(?:one\\s+)?(?:also\\s+)?${DOES}`, 'i'),
+  new RegExp('^(?:[Tt]he|[Tt]his)\\s+(?:(?:latest|new|newest|small|big|major|minor|free)\\s+)*(?:[A-Z0-9][A-Za-z0-9\'’:&.-]*\\s+){0,6}?'
+    + `(?:patch|update|hotfix|version)(?:\\s+v?\\d+(?:\\.\\d+)*)?\\s+(?:also\\s+)?${DOES}`),
+  new RegExp(`^(?:[A-Z0-9][A-Za-z0-9'’:&.-]*\\s+){0,6}?(?:[Pp]atch|[Uu]pdate|[Hh]otfix|[Vv]ersion)\\s+v?\\d+(?:\\.\\d+)*\\s+(?:also\\s+)?${DOES}`),
+  new RegExp(`^(?:[Ii]t|[Tt]his)\\s+(?:also\\s+)?${DOES}`),
+];
+// A line that says where the notes are, or only that the update is out: nothing of what is in it.
+const TEASER_START = /^(?:read|see|check|find|head|click|visit)\b/i;
+const TEASER_WORDS = /\b(?:notes|details|below|here|changelog|link)\b/i;
+const TEASER_WHOLE = /^(?:here(?:'s| is| are)|(?:the )?full (?:patch )?notes|patch notes)\b/i;
+const IS_OUT = /\b(?:update|patch|hotfix|version)\b[^,]{0,40}\b(?:is|are)\s+(?:now\s+|currently\s+)?(?:available|live|out|rolling out)\b/i;
+// What a line that was cut may end in: words that only lead on to what is missing.
+const DANGLING = /[\s,]+(?:and|or|the|a|an|to|of|with|for|in|on|that|which|as|by|at|is|are|this|it)$/i;
+const CUT_MIN_WORDS = 4; // a cut line shorter than this says nothing ("Fixed an issue")
+
+// `text` at its sentence ends: after ". ", "! " or "? " when a capital, a digit or a bullet follows
+// and what stands before the stop is not an abbreviation.
+function sentences(text) {
+  const parts = [];
+  let start = 0;
+  SENTENCE_END.lastIndex = 0;
+  for (let match = SENTENCE_END.exec(text); match !== null; match = SENTENCE_END.exec(text)) {
+    const next = text.charAt(match.index + match[0].length);
+    if (next === '' || !(next.toLowerCase() !== next || STARTS_SENTENCE.test(next))) continue;
+    if (match[0][0] === '.' && ABBREVIATION.test(text.slice(start, match.index))) continue;
+    parts.push(text.slice(start, match.index + 1));
+    start = match.index + match[0].length;
   }
-  return items;
+  parts.push(text.slice(start));
+  return parts;
 }
 
-const notesLines = (item, most) => (item.text ? wrapPreview(item.text, NOTE_LINE_CHARS, most).lines.map(line => clip(line, LINE_BYTES)) : []);
+function withoutLeadIn(text) {
+  let rest = text;
+  for (const opening of LEAD_INS) rest = rest.replace(opening, '');
+  return rest;
+}
+
+// At most `maxChars` characters of `line`: cut after a word, "..." in place of the rest.
+function capLine(line, maxChars) {
+  const chars = Array.from(line);
+  if (chars.length <= maxChars) return line;
+  const room = Math.max(1, maxChars - ELLIPSIS.length);
+  const head = chars.slice(0, room + 1).join('');
+  const space = head.lastIndexOf(' ');
+  const kept = space > 0 ? head.slice(0, space) : chars.slice(0, room).join('');
+  return kept.replace(/[\s.,;:!?-]+$/, '') + ELLIPSIS;
+}
+
+/**
+ * What a text of patch notes says, as short lines: at most `maxItems` of them, each at most
+ * `maxChars` characters. Only cuts and splits what is there; no word is added or changed.
+ *
+ * The text is taken apart at line breaks, ";" and bullets, at sentence ends, and inside a list of
+ * changes before each of its verbs ("fixed a crash, improved loading and added a mode"); a comma
+ * alone splits nothing. An opening that carries nothing goes (see LEAD_INS). A line loses its
+ * closing stop and starts with a capital. Left out: a line with no letter in it, one that only
+ * points at the notes or says the update is out, and one that was said already. A line too long
+ * ends in "..." after a word. `cut` says the text is the start of a longer one (so does a text
+ * that ends in "..."): its last line then ends in "...", or goes when too little of it is left.
+ */
+export function summariseNotes(text, {maxItems = CHANGELOG_ITEMS, maxChars = CHANGELOG_LINE_CHARS, cut = false} = {}) {
+  if (typeof text !== 'string') return [];
+  const wasCut = cut === true || CUT_MARK.test(text);
+  const whole = text.replace(CUT_MARK, '');
+  const bullets = BULLET_START.test(whole);
+  const raw = [];
+  for (const block of whole.split(BLOCK_BREAK)) {
+    for (const bullet of bullets ? block.replace(BULLET_START, '').split(BULLET_BREAK) : [block]) {
+      for (const sentence of sentences(bullet.trim())) {
+        const said = withoutLeadIn(sentence.trim());
+        raw.push(...(LIST_START.test(said) ? said.split(LIST_BREAK) : [said]));
+      }
+    }
+  }
+  const lines = [];
+  const seen = new Set();
+  for (let i = 0; i < raw.length; i++) {
+    const last = wasCut && i === raw.length - 1;
+    let line = raw[i].replace(BULLET_START, '').trim().replace(/[\s.,;:]+$/, '');
+    if (last) {
+      if (line.split(' ').length < CUT_MIN_WORDS && lines.length > 0) continue;
+      while (DANGLING.test(line)) line = line.replace(DANGLING, '');
+      line = line.replace(/[\s.,;:-]+$/, '');
+    }
+    if (!HAS_LETTER_OR_DIGIT.test(line)) continue;
+    if ((TEASER_START.test(line) && TEASER_WORDS.test(line)) || TEASER_WHOLE.test(line)) continue;
+    if (IS_OUT.test(line) && line.indexOf(',') === -1) continue;
+    const key = line.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    const shown = capLine(line.charAt(0).toUpperCase() + line.slice(1), maxChars);
+    lines.push(clip(last && !shown.endsWith(ELLIPSIS) ? shown + ELLIPSIS : shown, CHANGELOG_LINE_BYTES));
+  }
+  return lines.slice(0, Math.max(0, maxItems));
+}
+
+const sourceName = (sourceId, prefix) => plainAscii(clip(textOf(sourceId).replace(prefix, '') || textOf(sourceId), LABEL_BYTES));
+
+// The changelog of the official versions newer than the installed one (`newer`, from mergeOfficial,
+// newest first): one entry per version that has notes. A version's text is the official source's
+// own preview of its patch notes or what a notes source (an unofficial site) wrote about it: the
+// longer one, the official one among equals, and the next one when that says nothing.
+function buildChangelog(newer, notes) {
+  const entries = [];
+  for (const patch of newer) {
+    const texts = [];
+    if (patch.notes) {
+      texts.push({
+        text: patch.notes, cut: patch.notesChars !== null, date: '', mark: '',
+        from: [sourceName(patch.notesSource, OFFICIAL_ID_PREFIX), OFFICIAL_TAG].concat(patch.notesChars !== null ? [`first ${patch.notesShown} of ${patch.notesChars} chars`] : []),
+      });
+    }
+    for (const source of notes) {
+      const note = source.state === 'ok'
+        ? list(source.entries).find(entry => isEntry(entry) && plainNotes(entry.notes) !== '' && (entry.version === patch.version || sameVersion(entry.version, patch.version)))
+        : undefined;
+      if (!note) continue;
+      const text = plainNotes(note.notes);
+      texts.push({
+        text, cut: note.notes.length >= NOTES_CUT_AT, date: textOf(note.date), mark: source.stale ? STALE_MARK : '',
+        from: [sourceName(source.sourceId, NOTES_ID_PREFIX), UNOFFICIAL_TAG],
+      });
+    }
+    texts.sort((a, b) => b.text.length - a.text.length);
+    for (const found of texts) {
+      const items = summariseNotes(found.text, {maxItems: entries.length === 0 ? CHANGELOG_ITEMS : CHANGELOG_OLDER_ITEMS, cut: found.cut});
+      if (items.length === 0) continue;
+      // The day the version came out; the day of the note where the official source has none.
+      const date = plainAscii(clip(patch.date || found.date, CELL_BYTES));
+      entries.push({version: shortVersion(patch.version), meta: (date ? [date] : []).concat(found.from).join(' · '), mark: found.mark, items});
+      break;
+    }
+  }
+  return entries;
+}
+
+/**
+ * The changelog entries of one game, newest version first: {version, meta, mark, items}. `meta` is
+ * what is known about the text: the version's day, the source's name and "official" or
+ * "unofficial", and for a preview how much of the text it is; `items` are its lines (see
+ * summariseNotes), four at most for the newest version and two for an older one.
+ */
+export function changelogEntries(game) {
+  if (game === null || typeof game !== 'object') return [];
+  const sources = list(game.lines).filter(source => source !== null && typeof source === 'object');
+  const newer = mergeOfficial(sources.filter(source => source.kind === 'official')).filter(entry => entry.newer);
+  return buildChangelog(newer, sources.filter(source => source.kind === 'notes'));
+}
+
+/**
+ * What of `entries` fits `lines` rows, a row per version and per line of it: {entries, more}.
+ * The newest first, each with as many of its lines as fit and one at least; `more` counts the
+ * versions left out, and the line that says so has its row kept.
+ */
+export function fitChangelog(entries, lines) {
+  const all = list(entries);
+  const shown = [];
+  let used = 0;
+  for (let i = 0; i < all.length; i++) {
+    // Not the last one: a row stays free for the count of the rest.
+    const room = lines - used - 1 - (i < all.length - 1 ? 1 : 0);
+    if (room < 1) break;
+    const count = Math.min(all[i].items.length, room);
+    shown.push({...all[i], items: all[i].items.slice(0, count)});
+    used += 1 + count;
+  }
+  const more = all.length - shown.length;
+  // Rows no version needed go to lines that were held back, the newest version first.
+  let spare = lines - used - (more > 0 ? 1 : 0);
+  for (let i = 0; i < shown.length && spare > 0; i++) {
+    const extra = Math.min(spare, all[i].items.length - shown[i].items.length);
+    shown[i].items = all[i].items.slice(0, shown[i].items.length + extra);
+    spare -= extra;
+  }
+  return {entries: shown, more};
+}
+
+// Why there is no text, in one line: nothing found where a notes source was checked, else the worst of what stood in the way.
+function noNotesText(notes) {
+  const states = notes.map(source => source.state);
+  return NO_NOTES_TEXT[states.includes('ok') || states.includes('no-data') ? 'no-data' : states.includes('error') ? 'error' : 'never'];
+}
 
 // Cyan only for a version newer than the installed one that this firmware can run; grey for an older one.
 function storeTone(entry, installed) {
@@ -420,7 +640,7 @@ function storeTone(entry, installed) {
 // way) stands after the version when it fits `room.beside`. A note that does not fit gets a row of
 // its own (`room.below` wide) while the layout has rows for that, else it stays on the entry's row,
 // cut by the renderer.
-function storeRows(source, installed, layout, room) {
+function storeRows(source, installed, layout, room, format) {
   const mark = source.stale ? STALE_MARK : '';
   const name = clip(plainAscii(textOf(source.sourceId)), LABEL_BYTES);
   if (source.state !== 'ok') return [stateRow(name, mark, SOURCE_STATE_TEXT[source.state] || SOURCE_STATE_TEXT['no-data'])];
@@ -453,8 +673,10 @@ function storeRows(source, installed, layout, room) {
     // either. "listed as" goes where there is room or nowhere.
     const below = note !== '' && !fits(both) && !fits(note) && layout.notes;
     const inline = below ? '' : fits(both) ? both : note;
+    const match = format === null ? null : formatKeys(entry).includes(format);
     out.push({
       kind: 'store',
+      match,
       source: first ? name : '',
       mark: first ? mark : '',
       version: shortVersion(entry.version),
@@ -463,7 +685,7 @@ function storeRows(source, installed, layout, room) {
       facts: clip(plainAscii(facts), CELL_BYTES),
       note: clip(inline, LINE_BYTES),
     });
-    if (below) out.push({kind: 'note', text: clip(both.length <= room.below ? both : note, LINE_BYTES)});
+    if (below) out.push({kind: 'note', match, text: clip(both.length <= room.below ? both : note, LINE_BYTES)});
   });
   if (layout.more && entries.length > layout.entries) out.push(stateRow('', '', `+ ${entries.length - layout.entries} more`));
   if (out.length === 0) out.push(stateRow(name, mark, SOURCE_STATE_TEXT['no-data']));
@@ -471,9 +693,9 @@ function storeRows(source, installed, layout, room) {
 }
 
 // The next layout that makes the block shorter, or null when it is as short as it gets.
-function shorter(block, installed, room) {
+function shorter(block, installed, room, format) {
   for (let step = block.step + 1; step < STORE_LAYOUTS.length; step++) {
-    const rows = storeRows(block.source, installed, STORE_LAYOUTS[step], room);
+    const rows = storeRows(block.source, installed, STORE_LAYOUTS[step], room, format);
     if (rows.length < block.rows.length) return {step, rows};
   }
   return null;
@@ -484,13 +706,13 @@ function shorter(block, installed, room) {
 // the longest block, the last one among equals. So notes on rows of their own go first, then
 // entries without a version, then versions. When even the shortest layouts do not fit: what fits
 // of them and a count of the rest.
-function storeBlocks(stores, installed, most, room) {
-  const blocks = stores.map(source => ({source, step: 0, rows: storeRows(source, installed, STORE_LAYOUTS[0], room)}));
+function storeBlocks(stores, installed, most, room, format) {
+  const blocks = stores.map(source => ({source, step: 0, rows: storeRows(source, installed, STORE_LAYOUTS[0], room, format)}));
   let total = blocks.reduce((sum, block) => sum + block.rows.length, 0);
   while (total > most) {
     let pick = null;
     for (const block of blocks) {
-      const next = shorter(block, installed, room);
+      const next = shorter(block, installed, room, format);
       if (next === null) continue;
       const better = pick === null || next.step < pick.next.step
         || (next.step === pick.next.step && block.rows.length >= pick.block.rows.length);
@@ -531,51 +753,63 @@ function checkedText(game, sources, now) {
  *             facts, note} per listed version, {kind: 'note', text} for a note too long for its
  *             entry's row, and {kind: 'state', source, mark, text} for everything else; the
  *             heading says when the game was last checked. Without a store source: no rows.
+ *             With a `format` of the format filter other than ANY, a version's rows also say
+ *             whether it is listed in that format (`match`: true or false; null without one).
  *             A store the owner turned off (`offStores`, ids) keeps one row that says "off".
- * and under those `notes`, blocks {heading, mark, lines}: "What's new in <version>" with where it
- * is from (the official preview, or an unofficial site) and the start of the text, or a heading
- * alone that says why a site has nothing.
+ * and under those `changelog`, {heading, entries, note} or null: what is known about the official
+ * versions newer than the installed one, newest first. An entry is {version, meta, mark, items}
+ * (see changelogEntries); `note` is one closing line: how many older versions with notes did not
+ * fit, or that no notes were found. Null when the game is up to date, and when there is neither
+ * a text nor a notes source to have one from.
  * `mark` is 'stale' where a source's last check failed and what it shows is older.
  * tone: 'plain' | 'dim' | 'update' | 'official' | 'warn'.
  *
- * The pane has `maxUnits` rows under the tiles: each table may be that tall less what the notes
- * take (two rows for a block's heading, one per line of text). A note keeps two lines and takes a
- * third when the tables leave room. What does not fit a table gives way in turn: a note on a row
+ * The pane has `maxUnits` rows under the tiles: each table may be that tall less what the changelog
+ * keeps (its heading, a row for the newest version, two for its lines and one for the count of the
+ * rest; its rows are lower than a table's, five to their six, its heading one and a half). The
+ * changelog then has the room the tables leave (see fitChangelog). What does not fit a table gives
+ * way in turn: a note on a row
  * of its own, a store's entry without a version next to one with a version, then the versions of
  * the stores (every store keeps a row); the official table ends in a count of the older versions.
  */
-export function detailView(game, now, maxUnits = DEFAULT_DETAIL_UNITS, offStores = []) {
-  if (game === null || typeof game !== 'object') return {tiles: [], official: null, stores: null, notes: []};
+export function detailView(game, now, maxUnits = DEFAULT_DETAIL_UNITS, offStores = [], format = ANY_FORMAT) {
+  if (game === null || typeof game !== 'object') return {tiles: [], official: null, stores: null, changelog: null};
   const sources = list(game.lines).filter(source => source !== null && typeof source === 'object');
   const official = sources.filter(source => source.kind === 'official');
   const notes = sources.filter(source => source.kind === 'notes');
   const stores = sources.filter(source => source.kind !== 'official' && source.kind !== 'notes');
   const merged = mergeOfficial(official);
   const tiles = [installedTile(game), storesTile(game, stores), officialTile(game, official, merged)];
-  if (sources.length === 0) return {tiles, official: null, stores: null, notes: []};
+  if (sources.length === 0) return {tiles, official: null, stores: null, changelog: null};
 
   const newer = merged.filter(entry => entry.newer);
-  const items = notesItems(newer, notes);
-  const least = items.map(item => Math.min(NOTES_MIN_LINES, notesLines(item, NOTES_LINES).length));
-  const taken = least.reduce((sum, lines) => sum + NOTES_HEAD_UNITS + lines, 0);
+  const entries = buildChangelog(newer, notes);
+  const headed = newer.length > 0 && (entries.length > 0 || notes.length > 0);
+  // What the changelog keeps whatever the tables hold, in its rows and in theirs.
+  const kept = entries.length === 0 ? 1 : 1 + Math.min(CHANGELOG_MIN_ITEMS, entries[0].items.length) + (entries.length > 1 ? 1 : 0);
+  const taken = headed ? Math.ceil((CHANGELOG_HEAD_SIXTHS + CHANGELOG_ROW_SIXTHS * kept) / 6) : 0;
   const most = Math.max(1, maxUnits - taken);
   const table = newer.length > 0 ? officialTable(newer, most) : null;
   const checked = checkedText(game, sources, now);
   // After the stores in use: those turned off, which say only that.
   const listed = stores.concat(list(offStores).filter(id => typeof id === 'string' && id !== '')
     .map(sourceId => ({sourceId, kind: 'store', state: 'off', stale: false, entries: []})));
-  const rows = listed.length ? storeBlocks(listed, game.installedVersion, most, table ? STORE_ROOM : STORE_ROOM_WIDE) : [];
-  let spare = maxUnits - taken - Math.max(table ? table.rows.length : 0, rows.length);
-  const blocks = items.map((item, index) => {
-    const lines = notesLines(item, Math.max(1, Math.min(NOTES_LINES, least[index] + Math.max(0, spare))));
-    spare -= lines.length - least[index];
-    return {heading: clip(plainAscii(item.heading), LINE_BYTES), mark: item.mark, lines: item.text ? lines : []};
-  });
+  const chosen = typeof format === 'string' && format !== ANY_FORMAT ? format : null;
+  const rows = listed.length ? storeBlocks(listed, game.installedVersion, most, table ? STORE_ROOM : STORE_ROOM_WIDE, chosen) : [];
+  let changelog = null;
+  if (headed) {
+    const left = (maxUnits - Math.max(table ? table.rows.length : 0, rows.length)) * 6 - CHANGELOG_HEAD_SIXTHS;
+    const fitted = fitChangelog(entries, Math.max(1, Math.floor(left / CHANGELOG_ROW_SIXTHS)));
+    const older = fitted.entries.length > 0 ? 'older ' : '';
+    const note = entries.length === 0 ? noNotesText(notes)
+      : fitted.more > 0 ? `+ ${fitted.more} ${older}version${fitted.more === 1 ? '' : 's'} with notes` : '';
+    changelog = {heading: CHANGELOG_HEADING, entries: fitted.entries, note};
+  }
   return {
     tiles,
     official: table,
     stores: {heading: listed.length ? `Stores · ${checked}` : checked, mark: '', rows},
-    notes: blocks,
+    changelog,
   };
 }
 

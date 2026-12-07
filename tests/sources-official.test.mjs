@@ -556,7 +556,7 @@ test('sony fetchTitle: a title without a version file is not requested', async (
   assert.equal(http.calls.length, 0);
 });
 
-test('index: the eight adapters keyed by type with the right mode and kind', async () => {
+test('index: the ten adapters keyed by type with the right mode and kind', async () => {
   const {adapters} = await import('../app/src/core/sources/index.js');
   const expected = {
     'blackbox-v2': ['catalog', 'store'],
@@ -567,6 +567,8 @@ test('index: the eight adapters keyed by type with the right mode and kind', asy
     'orbis-history': ['title', 'official'],
     'sony-version-xml': ['title', 'official'],
     'updatecrazy-notes': ['title', 'notes'],
+    'mp1st-notes': ['title', 'notes'],
+    'listing-crawl': ['title', 'store'],
   };
   assert.deepEqual(Object.keys(adapters).sort(), Object.keys(expected).sort());
   for (const type of Object.keys(expected)) {

@@ -2,10 +2,16 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import {FILTERS, buildRows, summary, stepFilter, toggleHidden, toggleSource, countByStatus, buildDebug, createGameCache} from '../app/src/ui/model.js';
+import {
+  FILTERS, buildRows, summary, stepFilter, toggleHidden, toggleSource, countByStatus, buildDebug, createGameCache, EXIT_CLOSED, exitDialogStep,
+  progressFraction, ANY_FORMAT, formatKeys, formatOptions, matchesFormat, newestInFormat, stepFormat,
+  mergeScan, replaceTitle, focusAfter, progressLabel, formatWindow, isDpadStep,
+} from '../app/src/ui/model.js';
 import {computeGame} from '../app/src/core/status.js';
 import {
   ageText, displayName, gameLabel, clip, shortVersion, rowStatus, firmwareText, detailView, sourceRows,
+  clockText, localOffsetMinutes, msToNextMinute,
+  summariseNotes, changelogEntries, fitChangelog,
 } from '../app/src/ui/format.js';
 
 const NOW = 1900000000000;
@@ -256,11 +262,15 @@ function rowText(row) {
   return `${source} | ${row.text}`;
 }
 const tableTexts = table => (table ? [`# ${table.heading}`].concat(table.rows.map(rowText)) : null);
-const notesTexts = view => view.notes.flatMap(block => [`# ${block.heading}${block.mark ? ` [${block.mark}]` : ''}`].concat(block.lines));
+const changelogTexts = view => (view.changelog ? [`# ${view.changelog.heading}`]
+  .concat(view.changelog.entries.flatMap(item => [`${item.version} · ${item.meta}${item.mark ? ` [${item.mark}]` : ''}`].concat(item.items.map(text => `- ${text}`))))
+  .concat(view.changelog.note ? [`(${view.changelog.note})`] : []) : null);
 const tileOf = (view, label) => tileTexts(view).find(text => text.startsWith(`${label}|`));
-// What the pane counts against its room: the taller table, and per note its heading (two rows) and lines.
+// What the pane counts against its room, in table rows: the taller table, and for the changelog its
+// heading (a row and a half) and five sixths of a row per version, per line of it and for the line that closes it.
+const changelogRows = view => view.changelog.entries.reduce((sum, item) => sum + 1 + item.items.length, 0) + (view.changelog.note ? 1 : 0);
 const unitCount = view => Math.max(view.official ? view.official.rows.length : 0, view.stores ? view.stores.rows.length : 0)
-  + view.notes.reduce((sum, block) => sum + 2 + block.lines.length, 0);
+  + (view.changelog ? (9 + 5 * changelogRows(view)) / 6 : 0);
 
 test('detailView: three readout tiles say installed, in stores and official latest', () => {
   const view = detailView(game({
@@ -384,137 +394,237 @@ function notesView(noteEntries, over) {
   });
 }
 
-test('detailView: "What\'s new" shows the start of the newest note and where it is from', () => {
+test('detailView: the changelog lists the newer versions that have notes, newest first, each with where its text is from', () => {
   const view = detailView(notesView([
     entry({version: '01.056.000', newer: true, date: '2026-06-26', notes: LONG_NOTE}),
-    entry({version: '01.052.000', newer: true, notes: 'Older text.'}),
+    entry({version: '01.052.000', newer: true, date: '2026-03-02', notes: 'Older text.'}),
   ]), NOW, 40);
   assert.deepEqual(tableTexts(view.official), ['# Official, newer than installed', '1.056 | 2026-06-25 | 140.3 GB | ', '1.052 |  |  | ']);
   assert.deepEqual(tableTexts(view.stores), ['# Stores · checked 2 min ago', 'blackbox | 1.052:update |  | PKG | ']);
-  assert.deepEqual(notesTexts(view), [
-    "# What's new in 1.056 · unofficial notes, updatecrazy",
-    'Fixed a crash when loading a save made in an older version of the game. Improved',
-    'performance in the capital. Fixed [link] and several quest blockers reported by',
-    'players.',
+  assert.deepEqual(changelogTexts(view), [
+    '# Changelog',
+    // The day the version came out; the day of the note where that is not known.
+    '1.056 · 2026-06-25 · updatecrazy · unofficial',
+    '- Fixed a crash when loading a save made in an older version of the game',
+    '- Improved performance in the capital',
+    '- Fixed [link] and several quest blockers reported by players',
+    '1.052 · 2026-03-02 · updatecrazy · unofficial',
+    '- Older text',
   ]);
-  // The first entry without text is passed over.
-  const second = detailView(notesView([entry({version: '01.056.000', newer: true, notes: null}), entry({newer: true, notes: 'Older text.'})]), NOW, 40);
-  assert.deepEqual(notesTexts(second), ["# What's new in 1.052 · unofficial notes, updatecrazy", 'Older text.']);
+  assert.deepEqual(changelogEntries(notesView([entry({version: '01.056.000', newer: true, notes: 'Text.'})])),
+    [{version: '1.056', meta: '2026-06-25 · updatecrazy · unofficial', mark: '', items: ['Text']}]);
+  // An entry without text, one whose text only points at the notes, and a note for a version that is not a newer official one: none.
+  const second = detailView(notesView([
+    entry({version: '01.056.000', newer: true, notes: null}),
+    entry({version: '01.060.000', newer: true, notes: 'For no official version.'}),
+    entry({newer: true, notes: 'Read the full patch notes below.'}),
+  ]), NOW, 40);
+  assert.deepEqual(changelogTexts(second), ['# Changelog', '(No notes found for the newer versions.)']);
 });
 
-test('detailView: at most three lines of a note, the last one ends in "..."', () => {
-  const lines = detailView(notesView([entry({version: '01.056.000', newer: true, notes: `${LONG_NOTE} ${LONG_NOTE}`})]), NOW, 40).notes[0].lines;
-  assert.equal(lines.length, 3);
-  assert.ok(lines[2].endsWith('...'));
-  for (const line of lines) assert.ok(line.length <= 80, line);
+test('detailView: the changelog holds at most four lines of the newest version and two of an older one, each on one row', () => {
+  const many = 'Fixed one. Fixed two. Fixed three. Fixed four. Fixed five. Fixed six.';
+  const wide = `Fixed ${'a very long description of what went wrong '.repeat(4)}in the garage.`;
+  const view = detailView(notesView([
+    entry({version: '01.056.000', newer: true, notes: `${wide} ${many}`}),
+    entry({version: '01.052.000', newer: true, notes: many}),
+  ]), NOW, 40);
+  assert.deepEqual(view.changelog.entries.map(item => item.items.length), [4, 2]);
+  assert.deepEqual(view.changelog.entries[1].items, ['Fixed one', 'Fixed two']);
+  assert.ok(view.changelog.entries[0].items[0].endsWith('...'));
+  for (const item of view.changelog.entries) for (const line of item.items) assert.ok(line.length <= 76, line);
 });
 
-test('detailView: notes states are a heading alone; the stale mark and other source names', () => {
-  const heading = (entries, over) => notesTexts(detailView(notesView(entries, over), NOW));
-  assert.deepEqual(heading([]), ["# What's new · updatecrazy: nothing found"]);
-  assert.deepEqual(heading([], {state: 'never'}), ["# What's new · updatecrazy: not checked yet"]);
-  assert.deepEqual(heading([], {state: 'error'}), ["# What's new · updatecrazy: unavailable"]);
-  assert.deepEqual(heading([entry({version: '01.056.000', newer: true, notes: 'Text.'})], {stale: true}),
-    ["# What's new in 1.056 · unofficial notes, updatecrazy [stale]", 'Text.']);
-  assert.deepEqual(heading([entry({version: '01.056.000', newer: true, notes: 'Text.'})], {sourceId: 'patch-site'}),
-    ["# What's new in 1.056 · unofficial notes, patch-site", 'Text.']);
+test('detailView: a changelog without notes says so in one line; the stale mark and other source names', () => {
+  const texts = (entries, over) => changelogTexts(detailView(notesView(entries, over), NOW));
+  assert.deepEqual(texts([]), ['# Changelog', '(No notes found for the newer versions.)']);
+  assert.deepEqual(texts([], {state: 'never'}), ['# Changelog', '(Notes for the newer versions: not checked yet.)']);
+  assert.deepEqual(texts([], {state: 'error'}), ['# Changelog', '(Notes for the newer versions: unavailable.)']);
+  assert.deepEqual(texts([entry({version: '01.056.000', newer: true, notes: 'Text.'})], {stale: true}),
+    ['# Changelog', '1.056 · 2026-06-25 · updatecrazy · unofficial [stale]', '- Text']);
+  assert.deepEqual(texts([entry({version: '01.056.000', newer: true, notes: 'Text.'})], {sourceId: 'patch-site'}),
+    ['# Changelog', '1.056 · 2026-06-25 · patch-site · unofficial', '- Text']);
+  // No notes source and no official preview: no changelog. Nor for a game that is up to date.
+  const none = notesView([]);
+  assert.equal(detailView({...none, lines: none.lines.filter(line => line.kind !== 'notes')}, NOW).changelog, null);
+  assert.equal(detailView(game({lines: [official([entry({version: '01.041.000'})]), notesLine([])]}), NOW).changelog, null);
 });
 
-test('detailView: the official patch-notes preview of a PS4 title', () => {
-  const view = detailView(game({
+test('detailView: the official patch-notes previews of a PS4 title stand in the changelog as "official"', () => {
+  const ps4 = entries => game({
     platform: 'ps4', installedVersion: '01.00', status: 'update-listed', bestStoreVersion: '01.07', checkedAt: NOW,
     lines: [
-      official([
-        entry({version: '01.07', newer: true, date: '2019-03-01', notes: 'Bug fixes.', notesChars: 10}),
-        entry({version: '01.06', newer: true, notes: 'Stability.', notesChars: 10}),
-      ], {sourceId: 'official-orbis'}),
+      official(entries, {sourceId: 'official-orbis'}),
       store('blackbox', [entry({version: '01.07', formats: ['PKG'], regions: ['EUR'], newer: true})]),
     ],
-  }), NOW, 40);
-  assert.deepEqual(tableTexts(view.official), ['# Official, newer than installed', '1.07 | 2019-03-01 |  | ', '1.06 |  |  | ']);
-  assert.deepEqual(notesTexts(view), ["# What's new in 1.07 · official preview", 'Bug fixes.']);
+  });
+  const view = detailView(ps4([
+    entry({version: '01.07', newer: true, date: '2019-03-01', notes: 'Bug fixes.', notesChars: 10}),
+    entry({version: '01.06', newer: true, notes: 'Stability.', notesChars: 10}),
+    entry({version: '01.03', newer: true, date: '2018-04-05', notes: null, notesChars: 0}),
+  ]), NOW, 40);
+  assert.deepEqual(tableTexts(view.official), ['# Official, newer than installed', '1.07 | 2019-03-01 |  | ', '1.06 |  |  | ', '1.03 | 2018-04-05 |  | ']);
+  assert.deepEqual(changelogTexts(view), ['# Changelog', '1.07 · 2019-03-01 · orbis · official', '- Bug fixes', '1.06 · orbis · official', '- Stability']);
   assert.deepEqual(tableTexts(view.stores), ['# Stores · checked just now', 'blackbox | 1.07:update |  | PKG · EUR | ']);
-});
-
-test('detailView: the stores table, one row per listed version', () => {
-  const view = detailView(game({
-    status: 'update-listed', bestStoreVersion: '01.052.000', checkedAt: NOW - 12 * MINUTE,
-    lines: [
-      store('blackbox', [entry({formats: ['PKG', 'FFPFSC'], newer: true})]),
-      store('dlpsgame', [
-        entry({version: 'v01.052', formats: ['PKG', 'exFAT'], regions: ['EU'], note: 'Arabic / BackPort', newer: true}),
-        entry({version: '01.041', formats: ['exFAT']}),
-        entry({version: '01.030.000'}),
-      ]),
-      store('overdrive', [entry({version: null, formats: ['PKG']}), entry({version: 'Latest'})], {stale: true}),
-      store('warned', [entry({version: '01.060.000', newer: true, needsFirmware: '14.00', note: 'big'})]),
-      store('fpkgi', [], {state: 'error'}),
-      store('other', [], {state: 'never'}),
-      store('third', []),
-    ],
-  }), NOW, 40);
-  assert.equal(view.official, null);
-  assert.deepEqual(tableTexts(view.stores), [
-    '# Stores · checked 12 min ago',
-    'blackbox | 1.052:update |  | PKG, FFPFSC | ',
-    'dlpsgame | 1.052:update |  | PKG, exFAT · EU | Arabic / BackPort',
-    ' | 1.041:plain |  | exFAT | ',
-    ' | 1.030:dim |  |  | ',
-    'overdrive[stale] | listed, version unknown · PKG',
-    ' | listed, version unknown · (Latest)',
-    'warned | 1.060:plain | needs FW 14.00 |  | big',
-    'fpkgi | unavailable',
-    'other | not checked',
-    'third | not listed',
+  // A preview that is the start of a longer text says how much of it this is.
+  const preview = "- Fixed an issue in which player wouldn't be able to access the Basement after skipping Tutorial - Fixed an issue";
+  const cutShort = detailView(ps4([entry({version: '01.07', newer: true, date: '2019-03-01', notes: preview, notesChars: 280})]), NOW, 40);
+  assert.deepEqual(changelogTexts(cutShort), [
+    '# Changelog',
+    `1.07 · 2019-03-01 · orbis · official · first ${preview.length} of 280 chars`,
+    "- Fixed an issue in which player wouldn't be able to access the Basement...",
   ]);
-  // Without an installed version nothing is newer or older.
-  const unknown = detailView(game({installedVersion: null, lines: [store('blackbox', [entry({version: '01.07'})])]}), NOW);
-  assert.deepEqual(unknown.stores.rows.map(rowText), ['blackbox | 1.07:plain |  |  | ']);
+  // No previews at all, and no notes source: nothing to head.
+  assert.equal(detailView(ps4([entry({version: '01.07', newer: true})]), NOW, 40).changelog, null);
 });
 
-test('detailView stores: what the source wrote next to an entry stands where there is room', () => {
-  const rows = (fields, units = 40, beside = true) => detailView(game({
-    lines: (beside ? [official([entry({version: '01.056.000', newer: true})])] : []).concat([store('dlpsgame', [entry({newer: true, ...fields})])]),
-  }), NOW, units).stores.rows.map(rowText);
-  // "listed as": the version text of the source, when the app read another version out of it.
-  assert.deepEqual(rows({listedAs: '1.052'}), ['dlpsgame | 1.052:update |  |  | listed as 1.052']);
-  assert.deepEqual(rows({listedAs: '1.52', note: 'EU'}), ['dlpsgame | 1.052:update |  |  | listed as 1.52 · EU']);
-  // No room for both beside the official table: the note stays, "listed as" goes; never the version.
-  assert.deepEqual(rows({listedAs: '1.052', note: 'Arabic / BackPort'}), ['dlpsgame | 1.052:update |  |  | Arabic / BackPort']);
-  assert.deepEqual(rows({listedAs: '1.052', formats: ['PKG', 'exFAT'], regions: ['EUR']}), ['dlpsgame | 1.052:update |  | PKG, exFAT · EUR | ']);
-  assert.deepEqual(rows({listedAs: '1.052', formats: ['PKG', 'exFAT'], regions: ['EUR']}, 40, false),
-    ['dlpsgame | 1.052:update |  | PKG, exFAT · EUR | listed as 1.052']);
-  // A note too long for the row gets one of its own while the pane has rows for it; "listed as"
-  // stands with it there when that row holds both.
-  const long = 'Needs the backport for 9.00 to 11.00, Arabic subtitles';
-  assert.deepEqual(rows({listedAs: '1.052', note: long}), ['dlpsgame | 1.052:update |  |  | ', `> ${long}`]);
-  assert.deepEqual(rows({note: long}, 1), [`dlpsgame | 1.052:update |  |  | ${long}`]);
-  assert.deepEqual(rows({note: long}, 40, false), [`dlpsgame | 1.052:update |  |  | ${long}`], 'it fits the whole width');
-  assert.deepEqual(rows({listedAs: '1.052', note: `${long}, extra`}, 40, false), ['dlpsgame | 1.052:update |  |  | ', `> listed as 1.052 · ${long}, extra`]);
-  assert.deepEqual(rows({listedAs: 'x'.repeat(300)}), ['dlpsgame | 1.052:update |  |  | '], 'a version text that is no version text');
+test('detailView: an official preview and an unofficial note for one version: one entry, the longer text, the official one among equals', () => {
+  const both = (preview, note) => changelogTexts(detailView(game({installedVersion: '01.041.000', checkedAt: NOW, lines: [
+    official([entry({version: '01.056.000', newer: true, notes: preview})], {sourceId: 'official-orbis'}),
+    notesLine([entry({version: '01.056.000', newer: true, notes: note})]),
+  ]}), NOW, 40));
+  assert.deepEqual(both('Bug fixes.', 'Fixed a crash in the garage.'), ['# Changelog', '1.056 · updatecrazy · unofficial', '- Fixed a crash in the garage']);
+  assert.deepEqual(both('Fixed a crash in the garage.', 'Bug fixes.'), ['# Changelog', '1.056 · orbis · official', '- Fixed a crash in the garage']);
+  assert.deepEqual(both('Bug fixes.', 'Stability.'), ['# Changelog', '1.056 · orbis · official', '- Bug fixes']);
+  // A text that says nothing gives way to one that does.
+  assert.deepEqual(both('Bug fixes.', 'Read the official patch notes details for PS4 and PS5.'), ['# Changelog', '1.056 · orbis · official', '- Bug fixes']);
 });
 
-test('detailView: a store that is turned off keeps a row that says so', () => {
-  const lines = [official([entry({version: '01.056.000', newer: true})]), store('overdrive', [entry({newer: true})])];
-  const view = detailView(game({lines, checkedAt: NOW}), NOW, 12, ['blackbox', 'dlpsgame']);
-  assert.deepEqual(tableTexts(view.stores), ['# Stores · checked just now', 'overdrive | 1.052:update |  |  | ', 'blackbox | off', 'dlpsgame | off']);
-  // It says nothing else: the tiles and the age of the check are those of the sources in use.
-  assert.deepEqual(view.tiles, detailView(game({lines, checkedAt: NOW}), NOW).tiles);
-  const allOff = detailView(game({lines: [lines[0]], checkedAt: NOW}), NOW, 12, ['blackbox']);
-  assert.equal(tileOf(allOff, 'In stores'), 'In stores|no sources|dim|');
-  assert.deepEqual(tableTexts(allOff.stores), ['# Stores · checked just now', 'blackbox | off']);
-  // Tight room: an "off" row counts like any other, and anything but a list of ids is no list.
-  assert.ok(unitCount(detailView(fullView(), NOW, 7, ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h'])) <= 7);
-  assert.deepEqual(detailView(game({lines, checkedAt: NOW}), NOW, 12, 'blackbox'), detailView(game({lines, checkedAt: NOW}), NOW, 12));
-  assert.deepEqual(detailView(game({lines, checkedAt: NOW}), NOW, 12, [null, 7, '']), detailView(game({lines, checkedAt: NOW}), NOW, 12));
+// ---------- changelog: what a note says, in short lines ----------
+
+test('summariseNotes: the texts of the notes sites lose their openings and fall into lines', () => {
+  const wide = {maxChars: 120};
+  assert.deepEqual(summariseNotes('The latest KCD2 patch 1.5.6 adds a travelling minstrel with a short side quest, a new controller layout option, '
+    + 'fixes a stuck dialogue in a village tavern, ...', wide),
+  ['Adds a travelling minstrel with a short side quest, a new controller layout option', 'Fixes a stuck dialogue in a village tavern...']);
+  assert.deepEqual(summariseNotes('The latest KCD2 patch 1.5.5 hides a history book in several villages. Players can now read new pages at the crossroads inn, ...', wide),
+    ['Hides a history book in several villages', 'Players can now read new pages at the crossroads inn...']);
+  assert.deepEqual(summariseNotes('Pitlane Works has pushed out a small Rally Legends 2 update for both consoles, and this fixes the save data issue that some '
+    + 'players hit after the last patch. The update is now live on PS4 and PS5, and', {...wide, cut: true}),
+  ['Fixes the save data issue that some players hit after the last patch']);
+  assert.deepEqual(summariseNotes('As expected, Pitlane Works has released Rally Legends 2 update 1.042 today, and this adds night stages to three countries '
+    + 'and fixes the co-driver calls that came late.', wide),
+  ['Adds night stages to three countries', 'Fixes the co-driver calls that came late']);
+  assert.deepEqual(summariseNotes('According to the official patch notes, this update fixes crashes; improves loading times • adds a photo mode', wide),
+    ['Fixes crashes', 'Improves loading times', 'Adds a photo mode']);
+  assert.deepEqual(summariseNotes('Rally Legends 2 update 1.042 is now available on PS5 and PS4. It adds night stages.', wide), ['Adds night stages']);
+  assert.deepEqual(summariseNotes('Version 1.5.6 brings new maps.\nThe update also fixes two crashes!', wide), ['Brings new maps', 'Fixes two crashes!']);
 });
 
-test('detailView: a source shows three versions at most, then "+ n more"', () => {
-  const many = [];
-  for (let i = 0; i < 9; i++) many.push(entry({version: `01.0${i}0.000`, formats: ['PKG']}));
-  const rows = detailView(game({lines: [store('blackbox', many)], checkedAt: NOW}), NOW, 40).stores.rows.map(rowText);
-  assert.equal(rows.length, 4);
-  assert.equal(rows[3], ' | + 6 more');
+test('summariseNotes: an official preview: its bullets, and a last one that was cut', () => {
+  const preview = "- Fixed an issue in which player wouldn't be able to access the Basement after skipping Tutorial - Fixed an issue";
+  assert.deepEqual(summariseNotes(preview, {cut: true}), ["Fixed an issue in which player wouldn't be able to access the Basement..."]);
+  assert.deepEqual(summariseNotes(preview, {cut: true, maxChars: 120}), ["Fixed an issue in which player wouldn't be able to access the Basement after skipping Tutorial"]);
+  assert.deepEqual(summariseNotes('- Fixed the garage - Added two liveries for the', {cut: true}), ['Fixed the garage', 'Added two liveries...']);
+  assert.deepEqual(summariseNotes('* Fixed the garage * Added two liveries'), ['Fixed the garage', 'Added two liveries']);
+  assert.deepEqual(summariseNotes('Bug fixes.'), ['Bug fixes']);
+  assert.deepEqual(summariseNotes('Stability improvements'), ['Stability improvements'], 'short already: as it is');
+});
+
+test('summariseNotes: splits only where the text is a list', () => {
+  assert.deepEqual(summariseNotes('Fixed a crash in the garage, improved loading times and added two liveries.'),
+    ['Fixed a crash in the garage', 'Improved loading times', 'Added two liveries']);
+  // Not lists: a clause between commas, "fixes" as a thing, a dash in a name, a number with dots, an abbreviation.
+  for (const whole of [
+    'Fixed an issue where, after loading, the game crashed',
+    'Adds stability improvements and fixes for crashes',
+    'Iron Requiem - Complete Edition gets new maps',
+    'Players on 1.5.6 keep their saves',
+    'New tracks, e.g. Monza and Spa',
+  ]) assert.deepEqual(summariseNotes(`${whole}.`, {maxChars: 120}), [whole], whole);
+});
+
+test('summariseNotes: nothing invented: lines that say nothing, twice the same and the caps', () => {
+  for (const nothing of [
+    'Read the official Rally Legends 2 update patch notes details for PS4, PC, PS5 and Xbox Series X.',
+    'Rally Legends 2 update 1.042 is now available on PS5 and PS4.',
+    'Here are the full patch notes.', 'Check out the details below!', '...', '???? ??', '', '   ', null, undefined, 7,
+  ]) assert.deepEqual(summariseNotes(nothing), [], String(nothing));
+  assert.deepEqual(summariseNotes('Bug fixes. Bug fixes. BUG FIXES. Stability. Read the full patch notes here.'), ['Bug fixes', 'Stability']);
+  assert.deepEqual(summariseNotes('One fix. Two fixes. Three fixes. Four fixes. Five fixes.'), ['One fix', 'Two fixes', 'Three fixes', 'Four fixes']);
+  assert.deepEqual(summariseNotes('One fix. Two fixes. Three fixes.', {maxItems: 2}), ['One fix', 'Two fixes']);
+  // A long line ends at a word, with "...".
+  assert.deepEqual(summariseNotes('Fixed the garage door that would not open after a race in the rain.', {maxChars: 40}), ['Fixed the garage door that would not...']);
+  assert.deepEqual(summariseNotes('Supercalifragilisticexpialidocious and more.', {maxChars: 12}), ['Supercali...']);
+  // Every word of a line is a word of the text, in its order.
+  const text = 'The latest KCD2 patch 1.5.6 adds a travelling minstrel with a short side quest, a new controller layout option, fixes a stuck dialogue in a village tavern, ...';
+  for (const line of summariseNotes(text)) {
+    const words = line.replace(/\.\.\.$/, '').toLowerCase().split(' ');
+    const source = text.toLowerCase().replace(/,(?= fixes)/, '').split(' ');
+    const at = source.indexOf(words[0]);
+    assert.ok(at >= 0, line);
+    assert.deepEqual(source.slice(at, at + words.length - 1), words.slice(0, -1), line);
+  }
+});
+
+test('summariseNotes: letters beyond ASCII are whole letters, and a line fits a text node', () => {
+  const czech = 'úprava přidává nové úrovně. Opravuje pády při načítání. Žluťoučký kůň úpěl ďábelské ódy a tento řádek je tak dlouhý, že se celý nevejde.';
+  assert.deepEqual(summariseNotes(czech, {maxChars: 40}), ['Úprava přidává nové úrovně', 'Opravuje pády při načítání', 'Žluťoučký kůň úpěl ďábelské ódy a...']);
+  const long = summariseNotes(`${'žluťoučký '.repeat(40)}kůň.`, {maxChars: 400});
+  assert.equal(long.length, 1);
+  assert.ok(utf8Bytes(long[0]) <= 255, String(utf8Bytes(long[0])));
+  assert.ok(long[0].endsWith('...'));
+});
+
+test('fitChangelog: the newest versions that fit, and how many are left out', () => {
+  const entries = [4, 2, 2, 2, 2, 2].map((count, index) => ({version: `1.0${9 - index}`, meta: 'x', mark: '', items: Array.from({length: count}, (_, i) => `line ${i + 1}`)}));
+  const shape = (list, lines) => {
+    const fitted = fitChangelog(list, lines);
+    return `${fitted.entries.map(item => item.items.length).join('+')} more ${fitted.more}`;
+  };
+  assert.equal(shape(entries, 40), '4+2+2+2+2+2 more 0');
+  assert.equal(shape(entries, 20), '4+2+2+2+2+2 more 0', 'six rows for the versions, fourteen for their lines');
+  assert.equal(shape(entries, 19), '4+2+2+2+2+1 more 0');
+  assert.equal(shape(entries, 17), '4+2+2+2+1 more 1', 'the line that counts the rest takes a row');
+  assert.equal(shape(entries, 8), '4+1 more 4');
+  assert.equal(shape(entries, 5), '3 more 5');
+  assert.equal(shape(entries, 3), '1 more 5');
+  assert.equal(shape(entries, 2), ' more 6', 'no room for a version and a line of it next to the count');
+  assert.equal(shape(entries, 0), ' more 6');
+  assert.equal(shape(entries.slice(0, 1), 5), '4 more 0');
+  assert.equal(shape(entries.slice(0, 1), 3), '2 more 0', 'one version: no count to keep a row for');
+  assert.equal(shape(entries.slice(0, 2), 6), '4 more 1', 'the newest version has its lines first');
+  assert.equal(shape(entries.slice(0, 2), 7), '4+1 more 0');
+  assert.equal(shape(entries.slice(0, 2), 4), '2 more 1');
+  assert.equal(shape([], 5), ' more 0');
+  // In order, the newest first; what is shown of a version are its first lines.
+  const fitted = fitChangelog(entries, 8);
+  assert.deepEqual(fitted.entries.map(item => item.version), ['1.09', '1.08']);
+  assert.deepEqual(fitted.entries[1].items, ['line 1']);
+  assert.equal(entries[1].items.length, 2, 'the entries given are left as they are');
+  for (let lines = 0; lines <= 24; lines++) {
+    const some = fitChangelog(entries, lines);
+    const used = some.entries.reduce((sum, item) => sum + 1 + item.items.length, 0) + (some.more ? 1 : 0);
+    assert.ok(used <= Math.max(1, lines), `${lines}: ${used}`);
+    assert.equal(some.entries.length + some.more, entries.length);
+    for (const item of some.entries) assert.ok(item.items.length >= 1);
+  }
+});
+
+test('detailView: more versions with notes than the pane holds: the newest, then a count of the older ones', () => {
+  const versions = [];
+  const notes = [];
+  for (let i = 6; i >= 1; i--) {
+    versions.push(entry({version: `01.05${i}.000`, newer: true, date: `2026-0${i}-01`}));
+    notes.push(entry({version: `01.05${i}.000`, newer: true, notes: `Fixed thing ${i}. Added thing ${i}. Improved thing ${i}.`}));
+  }
+  const six = game({installedVersion: '01.041.000', checkedAt: NOW, lines: [official(versions), notesLine(notes), store('blackbox', [entry({newer: true})])]});
+  const pane = detailView(six, NOW, 11);
+  assert.deepEqual(changelogTexts(pane), [
+    '# Changelog',
+    '1.056 · 2026-06-01 · updatecrazy · unofficial', '- Fixed thing 6', '- Added thing 6',
+    '(+ 5 older versions with notes)',
+  ]);
+  assert.ok(unitCount(pane) > 10 && unitCount(pane) <= 11);
+  assert.equal(pane.official.rows.length, 6);
+  const roomy = detailView(six, NOW, 16);
+  assert.deepEqual(roomy.changelog.entries.map(item => `${item.version}:${item.items.length}`), ['1.056:3', '1.055:2', '1.054:1']);
+  assert.equal(roomy.changelog.note, '+ 3 older versions with notes');
+  assert.ok(unitCount(roomy) <= 16);
+  assert.equal(detailView(six, NOW, 40).changelog.note, '');
+  const two = game({installedVersion: '01.041.000', checkedAt: NOW, lines: [official(versions.slice(0, 2)), notesLine(notes.slice(0, 2)), store('blackbox', [entry({newer: true})])]});
+  assert.equal(detailView(two, NOW, 7).changelog.note, '+ 1 older version with notes');
+  for (let room = 5; room <= 30; room++) assert.ok(unitCount(detailView(six, NOW, room)) <= room, `${room}`);
 });
 
 // Five newer official versions, a long unofficial note and three stores with five versions between them.
@@ -532,28 +642,28 @@ function fullView() {
     ],
   });
 }
-const sizes = view => `official ${view.official ? view.official.rows.length : '-'}, stores ${view.stores.rows.length}, notes ${view.notes.map(block => block.lines.length).join('+')}`;
+const sizes = view => `official ${view.official ? view.official.rows.length : '-'}, stores ${view.stores.rows.length}, changelog ${view.changelog.entries.map(item => item.items.length).join('+')}`;
 
 test('detailView budget: the tables stand side by side; what does not fit gives way in turn', () => {
-  assert.equal(sizes(detailView(fullView(), NOW, 40)), 'official 5, stores 6, notes 3');
-  // Twelve rows, the pane on screen: everything, the note with its third line.
-  assert.equal(sizes(detailView(fullView(), NOW)), 'official 5, stores 6, notes 3');
-  assert.equal(sizes(detailView(fullView(), NOW, 11)), 'official 5, stores 6, notes 3');
+  assert.equal(sizes(detailView(fullView(), NOW, 40)), 'official 5, stores 6, changelog 3');
+  // Twelve rows, and eleven, the pane on screen: everything, the three lines of the note.
+  assert.equal(sizes(detailView(fullView(), NOW)), 'official 5, stores 6, changelog 3');
+  assert.equal(sizes(detailView(fullView(), NOW, 11)), 'official 5, stores 6, changelog 3');
   // The note keeps two lines.
-  assert.equal(sizes(detailView(fullView(), NOW, 10)), 'official 5, stores 6, notes 2');
+  assert.equal(sizes(detailView(fullView(), NOW, 10)), 'official 5, stores 6, changelog 2');
   // A store's long note goes back on its entry's row.
   const noRow = detailView(fullView(), NOW, 9);
-  assert.equal(sizes(noRow), 'official 5, stores 5, notes 2');
+  assert.equal(sizes(noRow), 'official 5, stores 5, changelog 2');
   assert.ok(!noRow.stores.rows.some(row => row.kind === 'note'));
   assert.equal(noRow.stores.rows[3].note, 'Needs the backport for 9.00 to 11.00, Arabic subtitles');
   // blackbox lists a version and something without one: the latter goes; the official table counts its rest.
   const fitted = detailView(fullView(), NOW, 8);
-  assert.equal(sizes(fitted), 'official 4, stores 4, notes 2');
+  assert.equal(sizes(fitted), 'official 4, stores 4, changelog 2');
   assert.deepEqual(fitted.stores.rows.map(row => `${row.source}|${row.version}`), ['blackbox|1.052', 'overdrive|1.052', 'dlpsgame|1.052', '|1.041']);
   assert.equal(rowText(fitted.official.rows[3]), ' | + 2 older');
   // Now a store shows fewer versions.
   const tight = detailView(fullView(), NOW, 7);
-  assert.equal(sizes(tight), 'official 3, stores 3, notes 2');
+  assert.equal(sizes(tight), 'official 3, stores 3, changelog 2');
   assert.deepEqual(tight.stores.rows.map(row => row.source), ['blackbox', 'overdrive', 'dlpsgame']);
   // A source that lists nothing with a version keeps saying that it lists the game.
   const onlyUnknown = fullView();
@@ -568,13 +678,22 @@ test('detailView budget: the tables stand side by side; what does not fit gives 
   }
 });
 
-test('detailView budget: two notes blocks leave the tables what is left', () => {
+test('detailView budget: the changelog keeps its heading, the newest version, two lines of it and the count of the rest', () => {
   const view = fullView();
-  view.lines[0] = official(view.lines[0].entries.map((item, index) => (index === 0 ? {...item, notes: LONG_NOTE} : item)));
-  const both = detailView(view, NOW, 12);
-  assert.deepEqual(both.notes.map(block => block.heading), ["What's new in 1.056 · official preview", "What's new in 1.056 · unofficial notes, updatecrazy"]);
-  assert.equal(sizes(both), 'official 4, stores 4, notes 2+2');
-  assert.equal(unitCount(both), 12);
+  view.lines[0] = official(view.lines[0].entries.map((item, index) => (index === 1 ? {...item, notes: LONG_NOTE} : item)), {sourceId: 'official-orbis'});
+  const roomy = detailView(view, NOW, 14);
+  assert.deepEqual(roomy.changelog.entries.map(item => `${item.version} ${item.meta}: ${item.items.length}`),
+    ['1.056 2026-06-01 · updatecrazy · unofficial: 3', '1.055 2026-05-01 · orbis · official: 2']);
+  assert.equal(roomy.changelog.note, '');
+  assert.ok(unitCount(roomy) <= 14);
+  const twelve = detailView(view, NOW, 12);
+  assert.equal(sizes(twelve), 'official 5, stores 6, changelog 3');
+  assert.equal(twelve.changelog.note, '+ 1 older version with notes');
+  assert.ok(unitCount(twelve) <= 12);
+  const pane = detailView(view, NOW, 11);
+  assert.equal(sizes(pane), 'official 5, stores 6, changelog 2');
+  assert.equal(pane.changelog.note, '+ 1 older version with notes');
+  assert.ok(unitCount(pane) > 10 && unitCount(pane) <= 11);
 });
 
 test('detailView budget: stores that cannot fit end in a count, and every text stays under the node limit', () => {
@@ -611,10 +730,10 @@ test('detailView: when it was checked stands on the Stores heading', () => {
 });
 
 test('detailView: nothing to show', () => {
-  assert.deepEqual(detailView(null, NOW), {tiles: [], official: null, stores: null, notes: []});
+  assert.deepEqual(detailView(null, NOW), {tiles: [], official: null, stores: null, changelog: null});
   const none = detailView(game({lines: []}), NOW);
   assert.deepEqual(tileTexts(none), ['Installed|1.041|plain|on this console:dim', 'In stores|no sources|dim|', 'Official latest|no sources|dim|']);
-  assert.deepEqual([none.official, none.stores, none.notes], [null, null, []]);
+  assert.deepEqual([none.official, none.stores, none.changelog], [null, null, null]);
 });
 
 test('a notes line changes neither the row status, the counts, the filters nor the tiles', () => {
@@ -650,7 +769,7 @@ test('detailView never shows text the font cannot draw', () => {
 test('detailView: what is drawn in the numeral face is ASCII, the arrow, the middle dot or "..."', () => {
   const view = detailView(game({installedVersion: '01.000.000', checkedAt: NOW, lines: [
     official([entry({version: '01.056.000', newer: true, size: '1,4 Go · à jour', date: '25 juin 2026 – été', notes: 'Été'})]),
-    notesLine([entry({version: 'été', newer: true, notes: 'Texte'})], {sourceId: 'notes-žluťoučký'}),
+    notesLine([entry({version: '01.056.000', newer: true, notes: 'Texte'})], {sourceId: 'notes-žluťoučký'}),
     store('obchod-žluťoučký', [entry({newer: true, formats: ['PKG', 'Größe'], regions: ['Österreich'], note: 'Čeština'}), entry({version: 'dernière', formats: ['Größe']})]),
     store('über', [], {state: 'error'}),
   ]}), NOW, 40, ['vypnutý']);
@@ -664,12 +783,13 @@ test('detailView: what is drawn in the numeral face is ASCII, the arrow, the mid
       else if (row.kind === 'state') plain.push(row.source, row.mark, row.text);
     }
   }
-  for (const block of view.notes) plain.push(block.heading, block.mark);
+  plain.push(view.changelog.heading, view.changelog.note);
+  for (const item of view.changelog.entries) plain.push(item.version, item.meta, item.mark);
   assert.ok(plain.length > 20);
   for (const text of plain) assert.match(text, /^[\x20-\x7e\u00b7\u2192]*$/, text);
   // Text a source wrote keeps its letters: it is drawn in the other face.
-  assert.deepEqual(view.stores.rows[1], {kind: 'note', text: 'Čeština'});
-  assert.deepEqual(view.notes.map(block => block.lines[0]), ['Été', 'Texte']);
+  assert.deepEqual(view.stores.rows[1], {kind: 'note', match: null, text: 'Čeština'});
+  assert.deepEqual(view.changelog.entries.map(item => [item.meta, item.items]), [['25 juin 2026 - ?t? · ?lu?ou?k? · unofficial', ['Texte']]]);
   assert.equal(view.stores.rows[0].source, 'obchod-?lu?ou?k?');
   assert.equal(view.official.rows[0].date, '25 juin 2026 - ?t?');
 });
@@ -699,6 +819,367 @@ test('sourceRows: one row per source with state, age and error', () => {
 test('sourceRows: the id is drawn in the numeral face, the key stays the id', () => {
   const rows = sourceRows([{id: 'obchod-žluťoučký', type: 'x', enabled: true}], {sources: {}}, NOW);
   assert.deepEqual(rows.map(row => [row.key, row.id]), [['obchod-žluťoučký', 'obchod-?lu?ou?k?']]);
+});
+
+test('progressFraction: how much of a run is done, 0 to 1; no bar without a run or without jobs', () => {
+  assert.equal(progressFraction(null), null, 'no run');
+  assert.equal(progressFraction(undefined), null);
+  assert.equal(progressFraction({done: 0, total: 0}), null, 'a run with nothing to do');
+  assert.equal(progressFraction({done: 3, total: 0}), null);
+  assert.equal(progressFraction({done: 0, total: -2}), null);
+  for (const odd of [{}, {done: 1}, {done: 1, total: NaN}, {done: 1, total: Infinity}, {done: 1, total: '3'}, 7, 'x']) {
+    assert.equal(progressFraction(odd), null, JSON.stringify(odd));
+  }
+  // One title (Square): few jobs, and the bar is there from the first to the last.
+  assert.deepEqual([0, 1, 2, 3].map(done => progressFraction({done, total: 3})), [0, 1 / 3, 2 / 3, 1]);
+  assert.equal(progressFraction({done: 123, total: 271}), 123 / 271);
+  assert.equal(progressFraction({done: 271, total: 271}), 1);
+  // Never outside the track.
+  assert.equal(progressFraction({done: 300, total: 271}), 1);
+  assert.equal(progressFraction({done: -1, total: 271}), 0);
+  assert.equal(progressFraction({done: NaN, total: 271}), 0);
+  assert.equal(progressFraction({done: undefined, total: 271}), 0);
+});
+
+// The same instant as Date sees it at an offset of `offset` minutes east of UTC.
+const viaDate = (ms, offset) => {
+  const iso = new Date(ms + offset * MINUTE).toISOString();
+  return `${iso.slice(0, 10)}  ${iso.slice(11, 16)}`;
+};
+
+test('clockText: ISO date and 24 h time at an offset from UTC', () => {
+  const at = Date.UTC(2026, 11, 6, 18, 42, 30);
+  assert.equal(clockText(at, 60), '2026-12-06  19:42');
+  assert.equal(clockText(at, 0), '2026-12-06  18:42');
+  assert.equal(clockText(at, -300), '2026-12-06  13:42');
+  assert.equal(clockText(at, 330), '2026-12-07  00:12', 'a half-hour zone, past midnight');
+  assert.equal(clockText(at, 845), null, 'no such zone');
+  // Seconds are cut, not rounded.
+  assert.equal(clockText(Date.UTC(2026, 11, 6, 18, 42, 59, 999), 60), '2026-12-06  19:42');
+  assert.equal(clockText(Date.UTC(2026, 11, 6, 18, 43, 0), 60), '2026-12-06  19:43');
+});
+
+test('clockText: midnight, the turn of the year, a leap day', () => {
+  assert.equal(clockText(Date.UTC(2026, 11, 6, 23, 0, 0), 60), '2026-12-07  00:00');
+  assert.equal(clockText(Date.UTC(2026, 11, 6, 22, 59, 59), 60), '2026-12-06  23:59');
+  assert.equal(clockText(Date.UTC(2026, 11, 31, 23, 30), 60), '2027-01-01  00:30', 'the new year comes earlier in the east');
+  assert.equal(clockText(Date.UTC(2027, 0, 1, 0, 30), -60), '2026-12-31  23:30', 'and later in the west');
+  assert.equal(clockText(Date.UTC(2028, 1, 28, 23, 30), 60), '2028-02-29  00:30', 'a leap day');
+  assert.equal(clockText(Date.UTC(2028, 1, 29, 23, 30), 60), '2028-03-01  00:30');
+  assert.equal(clockText(Date.UTC(2027, 1, 28, 23, 30), 60), '2027-03-01  00:30', 'no leap day');
+  assert.equal(clockText(Date.UTC(2100, 1, 28, 12, 0), 720), '2100-03-01  00:00', '2100 is not a leap year');
+  assert.equal(clockText(Date.UTC(2000, 1, 28, 12, 0), 720), '2000-02-29  00:00', '2000 was');
+  assert.equal(clockText(0, 0), '1970-01-01  00:00');
+  assert.equal(clockText(0, -60), '1969-12-31  23:00');
+});
+
+test('clockText: summer time is a change of the offset, nothing else', () => {
+  // Central Europe, 2027-03-28: 01:59 at +60, then 03:00 at +120.
+  assert.equal(clockText(Date.UTC(2027, 2, 28, 0, 59), 60), '2027-03-28  01:59');
+  assert.equal(clockText(Date.UTC(2027, 2, 28, 1, 0), 120), '2027-03-28  03:00');
+  // And back, 2027-10-31: 02:59 at +120, then 02:00 at +60.
+  assert.equal(clockText(Date.UTC(2027, 9, 31, 0, 59), 120), '2027-10-31  02:59');
+  assert.equal(clockText(Date.UTC(2027, 9, 31, 1, 0), 60), '2027-10-31  02:00');
+});
+
+test('clockText: the same as Date for many instants and offsets', () => {
+  let seed = 12345;
+  const next = () => (seed = (seed * 1103515245 + 12345) % 2147483648);
+  for (let i = 0; i < 2000; i++) {
+    const ms = (next() % (200 * 365 * 24 * 60)) * MINUTE + (next() % 60000) - 40 * 365 * 24 * 60 * MINUTE; // 1930 to 2130
+    const offset = (next() % (1560 / 15 + 1)) * 15 - 720; // -12:00 to +14:00 in quarters of an hour
+    assert.equal(clockText(ms, offset), viaDate(ms, offset), `${ms} at ${offset}`);
+  }
+});
+
+test('clockText: nothing rather than a wrong time', () => {
+  const at = Date.UTC(2026, 11, 6, 18, 42);
+  for (const offset of [null, undefined, NaN, Infinity, '60', 60.5, -721, 841, {}]) {
+    assert.equal(clockText(at, offset), null, String(offset));
+  }
+  for (const ms of [null, undefined, NaN, Infinity, '0']) assert.equal(clockText(ms, 60), null, String(ms));
+});
+
+test('localOffsetMinutes: the offset the host reports, null when it reports none', () => {
+  assert.equal(localOffsetMinutes({firmware: '13.60', utcOffsetMinutes: 60}), 60);
+  assert.equal(localOffsetMinutes({utcOffsetMinutes: 0}), 0, 'UTC itself is an answer');
+  assert.equal(localOffsetMinutes({utcOffsetMinutes: -300}), -300);
+  assert.equal(localOffsetMinutes({utcOffsetMinutes: 840}), 840);
+  // The framework as it is today reports no offset: no clock.
+  assert.equal(localOffsetMinutes({model: 'x', firmware: '13.60', language: 'en-US'}), null);
+  for (const odd of [null, undefined, 7, 'x', {utcOffsetMinutes: null}, {utcOffsetMinutes: '60'}, {utcOffsetMinutes: 60.5},
+    {utcOffsetMinutes: NaN}, {utcOffsetMinutes: 900}, {utcOffsetMinutes: -800}]) {
+    assert.equal(localOffsetMinutes(odd), null, JSON.stringify(odd));
+  }
+});
+
+test('msToNextMinute: the wait until the minute changes', () => {
+  assert.equal(msToNextMinute(Date.UTC(2026, 11, 6, 18, 42, 30)), 30000);
+  assert.equal(msToNextMinute(Date.UTC(2026, 11, 6, 18, 42, 59, 999)), 1);
+  assert.equal(msToNextMinute(Date.UTC(2026, 11, 6, 18, 42, 0)), 60000, 'on the minute: a whole one');
+  assert.equal(msToNextMinute(-1), 1, 'before 1970');
+  for (const odd of [NaN, Infinity, null, undefined, 'x']) assert.equal(msToNextMinute(odd), 60000, String(odd));
+});
+
+const newer = (version, formats, over) => entry({version, formats, newer: true, ...over});
+// A small library: what is newer than installed, and in which formats.
+const FORMAT_GAMES = [
+  game({titleId: 'PPSA00001', name: 'Both', status: 'update-listed', bestStoreVersion: '01.060.000', lines: [
+    store('blackbox', [newer('01.060.000', ['PKG', 'FFPFSC']), entry({version: '01.030.000', formats: ['Folder']})]),
+    store('dlpsgame', [newer('01.056.000', ['exFAT']), newer('01.052.000', ['PKG'])]),
+  ]}),
+  game({titleId: 'PPSA00002', name: 'Exfat only', status: 'update-listed', bestStoreVersion: '01.050.000', lines: [
+    store('overdrive', [newer('01.050.000', ['exFAT']), newer('01.048.000', ['exFAT'], {needsFirmware: '14.00'})]),
+  ]}),
+  game({titleId: 'PPSA00003', name: 'No format', status: 'update-listed', bestStoreVersion: '01.044.000', lines: [
+    store('superpsx', [newer('01.044.000', [])]),
+  ]}),
+  game({titleId: 'PPSA00004', name: 'Current', status: 'up-to-date', lines: [store('blackbox', [entry({version: '01.041.000', formats: ['Archive']})])]}),
+  game({titleId: 'PPSA00005', name: 'Official only', status: 'official-not-listed', latestOfficial: '01.070.000', lines: [
+    official([newer('01.070.000', ['PKG'])]),
+  ]}),
+  game({titleId: 'PPSA00006', name: 'Hidden exfat', status: 'update-listed', bestStoreVersion: '01.050.000', lines: [
+    store('overdrive', [newer('01.050.000', ['exFAT', 'FFPKG'])]),
+  ]}),
+];
+
+test('formatKeys: the formats of a store entry as filter values', () => {
+  assert.deepEqual(formatKeys(entry({formats: ['PKG', 'FFPFSC']})), ['PKG', 'FFPFSC']);
+  assert.deepEqual(formatKeys(entry({formats: ['exFAT']})), ['EXFAT'], 'case is ignored');
+  assert.deepEqual(formatKeys(entry({formats: ['Folder', 'Archive', 'FFPKG']})), ['FOLDER', 'ARCHIVE', 'FFPKG']);
+  // What a source may write on one row, and its other names for the same thing.
+  assert.deepEqual(formatKeys(entry({formats: ['PKG, FFPFSC']})), ['PKG', 'FFPFSC'], 'one text for two');
+  assert.deepEqual(formatKeys(entry({formats: ['pkg / exfat', ' ffpfs+fpkg ', 'Pkg']})), ['PKG', 'EXFAT', 'FFPFSC'], 'separators, aliases, no doubles');
+  assert.deepEqual(formatKeys(entry({formats: 'exfat; PKG'})), ['EXFAT', 'PKG'], 'a text in place of a list');
+  // No format: one group of its own.
+  for (const none of [[], null, undefined, [''], ['  '], [null, 7, {}], ['???'], ', ,']) {
+    assert.deepEqual(formatKeys(entry({formats: none})), ['OTHER'], JSON.stringify(none));
+  }
+  assert.deepEqual(formatKeys(entry({formats: ['a very long text that is no format at all', 'PKG']})), ['PKG'], 'odd text beside a format is left out');
+  for (const odd of [null, undefined, 7, 'x']) assert.deepEqual(formatKeys(odd), [], String(odd));
+});
+
+test('formatOptions: ANY, then the formats newer versions are listed in, in a fixed order', () => {
+  assert.equal(ANY_FORMAT, 'ANY');
+  assert.deepEqual(formatOptions(FORMAT_GAMES), ['ANY', 'PKG', 'EXFAT', 'FFPFSC', 'FFPKG', 'OTHER']);
+  // Not from entries that are not newer (Folder, Archive), nor from official sources.
+  assert.deepEqual(formatOptions(FORMAT_GAMES.slice(3, 5)), ['ANY']);
+  assert.deepEqual(formatOptions([FORMAT_GAMES[1]]), ['ANY', 'EXFAT']);
+  assert.deepEqual(formatOptions([FORMAT_GAMES[2]]), ['ANY', 'OTHER'], 'only entries without a format');
+  // The others by name, after the three usual ones; OTHER last.
+  const many = game({lines: [store('s', [newer('02.000.000', ['Folder', 'Archive', 'FFPKG', 'FFPFSC', 'exFAT', 'PKG']), newer('01.900.000', [])])]});
+  assert.deepEqual(formatOptions([many]), ['ANY', 'PKG', 'EXFAT', 'FFPFSC', 'ARCHIVE', 'FFPKG', 'FOLDER', 'OTHER']);
+  for (const odd of [null, undefined, [], [null, 7, {}], [game({lines: null})], [game({lines: [null, {kind: 'store'}, store('s', [null, 7])]})]]) {
+    assert.deepEqual(formatOptions(odd), ['ANY'], JSON.stringify(odd));
+  }
+});
+
+test('matchesFormat: a store lists a newer version in that format', () => {
+  const [both, exfat, none, current, officialOnly] = FORMAT_GAMES;
+  for (const each of FORMAT_GAMES) assert.equal(matchesFormat(each, 'ANY'), true, each.name);
+  assert.deepEqual(FORMAT_GAMES.map(each => matchesFormat(each, 'PKG')), [true, false, false, false, false, false]);
+  assert.deepEqual(FORMAT_GAMES.map(each => matchesFormat(each, 'EXFAT')), [true, true, false, false, false, true]);
+  assert.deepEqual(FORMAT_GAMES.map(each => matchesFormat(each, 'OTHER')), [false, false, true, false, false, false]);
+  assert.equal(matchesFormat(both, 'FOLDER'), false, 'listed, but not newer');
+  assert.equal(matchesFormat(current, 'ARCHIVE'), false);
+  assert.equal(matchesFormat(officialOnly, 'PKG'), false, 'an official patch is no store entry');
+  assert.equal(matchesFormat(exfat, 'exfat'), false, 'values are the ones formatOptions gives');
+  // A newer version that needs a newer firmware still counts.
+  const needs = game({lines: [store('s', [newer('01.050.000', ['PKG'], {needsFirmware: '14.00'})])]});
+  assert.equal(matchesFormat(needs, 'PKG'), true);
+  for (const odd of [null, undefined, 7, {}, game({lines: 'x'})]) {
+    assert.equal(matchesFormat(odd, 'PKG'), false, String(odd));
+    assert.equal(matchesFormat(odd, 'ANY'), true);
+  }
+  assert.equal(matchesFormat(none, undefined), true, 'no format chosen');
+  assert.equal(matchesFormat(none, null), true);
+});
+
+test('newestInFormat: the newest newer version a store lists in the format', () => {
+  const [both, exfat, none, current] = FORMAT_GAMES;
+  assert.equal(newestInFormat(both, 'PKG'), '01.060.000');
+  assert.equal(newestInFormat(both, 'FFPFSC'), '01.060.000');
+  assert.equal(newestInFormat(both, 'EXFAT'), '01.056.000', 'lower than the newest overall');
+  assert.equal(newestInFormat(exfat, 'EXFAT'), '01.050.000');
+  assert.equal(newestInFormat(none, 'OTHER'), '01.044.000');
+  assert.equal(newestInFormat(both, 'FOLDER'), null);
+  assert.equal(newestInFormat(current, 'ARCHIVE'), null);
+  assert.equal(newestInFormat(both, 'ANY'), null, 'no format: the row shows what it always shows');
+  assert.equal(newestInFormat(both, null), null);
+  // Across stores, whatever their order, and by value: '1.9' is older than '1.10'.
+  const spread = game({lines: [
+    store('a', [newer('01.09', ['PKG'])]), store('b', [newer('01.10', ['PKG']), newer('01.02', ['PKG'])]), store('c', [newer('Latest', ['PKG'])]),
+  ]});
+  assert.equal(newestInFormat(spread, 'PKG'), '01.10');
+  assert.equal(newestInFormat(game({lines: [store('c', [newer('Latest', ['PKG'])])]}), 'PKG'), null, 'no readable version');
+  assert.equal(matchesFormat(game({lines: [store('c', [newer('Latest', ['PKG'])])]}), 'PKG'), true, 'but it is listed');
+  for (const odd of [null, undefined, 7]) assert.equal(newestInFormat(odd, 'PKG'), null);
+  // Asked twice: the same answer (the answer for a game is kept).
+  assert.equal(newestInFormat(both, 'EXFAT'), '01.056.000');
+});
+
+test('buildRows: the format filter and the tab both hold', () => {
+  const hidden = ['PPSA00006'];
+  assert.deepEqual(ids(buildRows(FORMAT_GAMES, 'all', hidden, 'ANY')), ids(buildRows(FORMAT_GAMES, 'all', hidden)));
+  assert.deepEqual(ids(buildRows(FORMAT_GAMES, 'all', hidden, 'EXFAT')), ['PPSA00001', 'PPSA00002']);
+  assert.deepEqual(ids(buildRows(FORMAT_GAMES, 'all', hidden, 'PKG')), ['PPSA00001']);
+  assert.deepEqual(ids(buildRows(FORMAT_GAMES, 'updates', hidden, 'EXFAT')), ['PPSA00001', 'PPSA00002']);
+  assert.deepEqual(ids(buildRows(FORMAT_GAMES, 'updates', hidden, 'OTHER')), ['PPSA00003']);
+  assert.deepEqual(ids(buildRows(FORMAT_GAMES, 'current', hidden, 'EXFAT')), [], 'nothing up to date has a newer version');
+  assert.deepEqual(ids(buildRows(FORMAT_GAMES, 'needsfw', hidden, 'EXFAT')), []);
+  // Hidden games: out of every tab but their own, where the format holds too.
+  assert.deepEqual(ids(buildRows(FORMAT_GAMES, 'hidden', hidden, 'EXFAT')), ['PPSA00006']);
+  assert.deepEqual(ids(buildRows(FORMAT_GAMES, 'hidden', hidden, 'PKG')), []);
+  assert.deepEqual(ids(buildRows(FORMAT_GAMES, 'all', [], 'FFPKG')), ['PPSA00006']);
+  // A format nothing is listed in: no rows.
+  assert.deepEqual(ids(buildRows(FORMAT_GAMES, 'all', hidden, 'ARCHIVE')), []);
+});
+
+test('stepFormat walks the format values and stops at both ends', () => {
+  const options = ['ANY', 'PKG', 'EXFAT'];
+  assert.equal(stepFormat(options, 'ANY', 1), 'PKG');
+  assert.equal(stepFormat(options, 'PKG', 1), 'EXFAT');
+  assert.equal(stepFormat(options, 'EXFAT', 1), 'EXFAT', 'the last one: no further');
+  assert.equal(stepFormat(options, 'ANY', -1), 'ANY', 'the first one: no further');
+  assert.equal(stepFormat(options, 'PKG', -1), 'ANY');
+  assert.equal(stepFormat(['ANY'], 'ANY', 1), 'ANY', 'nothing to choose from');
+  assert.equal(stepFormat(['ANY'], 'ANY', -1), 'ANY');
+  // A value that is not offered: on from ANY.
+  assert.equal(stepFormat(options, 'FFPFSC', 1), 'PKG');
+  assert.equal(stepFormat(options, 'FFPFSC', -1), 'ANY');
+  for (const odd of [null, undefined, [], 'x']) assert.equal(stepFormat(odd, 'PKG', 1), 'ANY', String(odd));
+});
+
+test('formatOptions: the chosen format stays among the values when no newer version is listed in it any more', () => {
+  assert.deepEqual(formatOptions([FORMAT_GAMES[1]], 'FFPFSC'), ['ANY', 'EXFAT', 'FFPFSC']);
+  assert.deepEqual(formatOptions([FORMAT_GAMES[1]], 'PKG'), ['ANY', 'PKG', 'EXFAT'], 'in its usual place');
+  assert.deepEqual(formatOptions([], 'OTHER'), ['ANY', 'OTHER']);
+  assert.deepEqual(formatOptions([FORMAT_GAMES[1]], 'EXFAT'), ['ANY', 'EXFAT']);
+  for (const none of ['ANY', null, undefined, 7]) assert.deepEqual(formatOptions([FORMAT_GAMES[1]], none), ['ANY', 'EXFAT'], String(none));
+});
+
+test('formatWindow: every value when they fit the row', () => {
+  const usual = ['ANY', 'PKG', 'EXFAT', 'FFPFSC', 'ARCHIVE', 'FFPKG', 'FOLDER', 'OTHER'];
+  assert.deepEqual(formatWindow(usual, 'ANY'), {chips: usual, before: 0, after: 0});
+  assert.deepEqual(formatWindow(usual, 'OTHER'), {chips: usual, before: 0, after: 0});
+  assert.deepEqual(formatWindow(['ANY'], 'ANY'), {chips: ['ANY'], before: 0, after: 0});
+  for (const odd of [null, undefined, 'x', []]) assert.deepEqual(formatWindow(odd, 'ANY'), {chips: [], before: 0, after: 0}, String(odd));
+});
+
+test('formatWindow: more values than fit: a run of them that holds the chosen one, and how many are left out on each side', () => {
+  const many = ['ANY', 'PKG', 'EXFAT', 'FFPFSC', 'ALPHAFORMAT1', 'BETAFORMAT22', 'GAMMAFORMAT3', 'DELTAFORMAT4', 'EPSILONFMT55', 'ZETAFORMAT66', 'ETAFORMAT777', 'THETAFORMAT8', 'OTHER'];
+  const cost = window => window.chips.reduce((sum, chip) => sum + chip.length + 3, 0) + (window.before ? 5 : 0) + (window.after ? 5 : 0);
+  const first = formatWindow(many, 'ANY', 60);
+  assert.deepEqual(first, {chips: ['ANY', 'PKG', 'EXFAT', 'FFPFSC', 'ALPHAFORMAT1'], before: 0, after: 8});
+  for (const chosen of many) {
+    const window = formatWindow(many, chosen, 60);
+    assert.ok(window.chips.includes(chosen), chosen);
+    assert.equal(window.before + window.chips.length + window.after, many.length, chosen);
+    assert.deepEqual(window.chips, many.slice(window.before, window.before + window.chips.length), `${chosen}: a run, in order`);
+    assert.ok(cost(window) <= 60, `${chosen}: ${cost(window)} fits`);
+  }
+  // The window moves only as far as the chosen value needs.
+  assert.deepEqual(formatWindow(many, 'BETAFORMAT22', 60), {chips: ['EXFAT', 'FFPFSC', 'ALPHAFORMAT1', 'BETAFORMAT22'], before: 2, after: 7});
+  assert.deepEqual(formatWindow(many, 'OTHER', 60), {chips: ['ZETAFORMAT66', 'ETAFORMAT777', 'THETAFORMAT8', 'OTHER'], before: 9, after: 0});
+  // A chosen value that is not among them: as for the first.
+  assert.deepEqual(formatWindow(many, 'NOPE', 60), first);
+  // Room for nothing: the chosen one is shown all the same.
+  assert.deepEqual(formatWindow(many, 'EXFAT', 1), {chips: ['EXFAT'], before: 2, after: 10});
+});
+
+test('isDpadStep: left and right of the directional pad, not of the stick', () => {
+  const pad = over => ({connected: true, leftX: 0, leftY: 0, buttons: [], ...over});
+  assert.equal(isDpadStep('left', pad({buttons: ['left']})), true);
+  assert.equal(isDpadStep('right', pad({buttons: ['right']})), true);
+  assert.equal(isDpadStep('right', pad({leftX: 0.9})), false, 'the stick is pushed that way');
+  assert.equal(isDpadStep('left', pad({leftX: -0.4})), false);
+  assert.equal(isDpadStep('left', pad({leftX: -0.4, buttons: ['left']})), true, 'the pad is held: that counts');
+  assert.equal(isDpadStep('left', pad({leftX: 0.9})), true, 'the stick points the other way: not what moved');
+  assert.equal(isDpadStep('right', pad({})), true, 'a tap that is over by now');
+  // No controller to ask (a keyboard in the preview): every step counts.
+  for (const none of [null, undefined, 7, {connected: false, leftX: 1}, {}]) assert.equal(isDpadStep('right', none), true, JSON.stringify(none));
+  assert.equal(isDpadStep('up', pad({buttons: ['up']})), false, 'only sideways');
+});
+
+test('rowStatus with a format: the newest version in that format, with its firmware warning', () => {
+  const [both, exfat] = FORMAT_GAMES;
+  assert.equal(parts(rowStatus(both)), '1.041:dim →:dim 1.060:update');
+  assert.equal(parts(rowStatus(both, newestInFormat(both, 'EXFAT'))), '1.041:dim →:dim 1.056:update');
+  assert.equal(parts(rowStatus(both, null)), '1.041:dim →:dim 1.060:update');
+  const needs = game({status: 'update-listed', bestStoreVersion: '01.060.000', lines: [
+    store('s', [newer('01.060.000', ['PKG']), newer('01.050.000', ['exFAT'], {needsFirmware: '14.00'})]),
+  ]});
+  assert.equal(parts(rowStatus(needs, newestInFormat(needs, 'EXFAT'))), '→:dim 1.050:plain needs FW 14.00:warn', 'as every row with a warning: no room for the installed version');
+  assert.equal(parts(rowStatus(exfat, 'not a version')), '1.041:dim →:dim 1.050:update', 'unreadable: as without a format');
+});
+
+test('detailView with a format: its store rows are marked, the others too, the tiles say the same', () => {
+  const [both, , none] = FORMAT_GAMES;
+  const plain = detailView(both, NOW, 12, []);
+  const exfat = detailView(both, NOW, 12, [], 'EXFAT');
+  assert.deepEqual(tileTexts(exfat), tileTexts(plain));
+  const marks = view => view.stores.rows.map(row => `${row.kind} ${row.version || row.text || ''} ${row.match}`);
+  assert.deepEqual(marks(plain), ['store 1.060 null', 'store 1.030 null', 'store 1.056 null', 'store 1.052 null']);
+  assert.deepEqual(marks(exfat), ['store 1.060 false', 'store 1.030 false', 'store 1.056 true', 'store 1.052 false']);
+  assert.deepEqual(marks(detailView(both, NOW, 12, [], 'PKG')), ['store 1.060 true', 'store 1.030 false', 'store 1.056 false', 'store 1.052 true']);
+  assert.deepEqual(marks(detailView(both, NOW, 12, [], 'ANY')), marks(plain));
+  assert.deepEqual(marks(detailView(none, NOW, 12, [], 'OTHER')), ['store 1.044 true']);
+  // Nothing else about a row changes.
+  const strip = view => view.stores.rows.map(({match, ...rest}) => rest);
+  assert.deepEqual(strip(exfat), strip(plain));
+  // A note on a row of its own goes with its entry; a row that only says something has no mark.
+  const long = 'Needs the backport for 9.00 to 11.00, Arabic subtitles, and a save made before the previous patch';
+  const noted = game({status: 'update-listed', bestStoreVersion: '01.060.000', lines: [
+    store('dlpsgame', [newer('01.060.000', ['PKG'], {note: long})]), store('overdrive', []),
+  ]});
+  assert.deepEqual(marks(detailView(noted, NOW, 12, [], 'EXFAT')).map(text => text.replace(long, 'NOTE')),
+    ['store 1.060 false', `note NOTE false`, 'state not listed undefined']);
+});
+
+const SHORTCUTS = ['triangle', 'square', 'l1', 'r1', 'l2', 'r2', 'options'];
+
+test('exit dialog: Circle on the main screen asks, Circle again or STAY goes back, nothing exits', () => {
+  assert.deepEqual(EXIT_CLOSED, {open: false, exiting: false});
+  const asked = exitDialogStep(EXIT_CLOSED, 'circle');
+  assert.deepEqual(asked, {dialog: {open: true, exiting: false}, effect: 'open'});
+  assert.deepEqual(exitDialogStep(asked.dialog, 'circle'), {dialog: EXIT_CLOSED, effect: 'close'});
+  assert.deepEqual(exitDialogStep(asked.dialog, 'stay'), {dialog: EXIT_CLOSED, effect: 'close'});
+  // STAY and EXIT are buttons of the dialog: without it they do nothing.
+  for (const button of ['stay', 'exit']) {
+    assert.deepEqual(exitDialogStep(EXIT_CLOSED, button), {dialog: EXIT_CLOSED, effect: 'ignore'}, button);
+  }
+  assert.equal(Object.isFrozen(EXIT_CLOSED), true);
+});
+
+test('exit dialog: Cross on EXIT exits once', () => {
+  const asked = exitDialogStep(EXIT_CLOSED, 'circle').dialog;
+  const left = exitDialogStep(asked, 'exit');
+  assert.deepEqual(left, {dialog: {open: true, exiting: true}, effect: 'exit'});
+  assert.deepEqual(exitDialogStep(left.dialog, 'exit'), {dialog: left.dialog, effect: 'ignore'}, 'a second press');
+  for (const button of SHORTCUTS) assert.equal(exitDialogStep(left.dialog, button).effect, 'ignore', button);
+  // Should the app still be there, Circle closes the dialog and it can be asked again.
+  assert.deepEqual(exitDialogStep(left.dialog, 'circle'), {dialog: EXIT_CLOSED, effect: 'close'});
+  const again = exitDialogStep(exitDialogStep(EXIT_CLOSED, 'circle').dialog, 'exit');
+  assert.equal(again.effect, 'exit');
+});
+
+test('exit dialog: shortcuts do nothing while it is open and pass when it is closed', () => {
+  const asked = exitDialogStep(EXIT_CLOSED, 'circle').dialog;
+  for (const button of [...SHORTCUTS, 'cross', 'something-new']) {
+    assert.deepEqual(exitDialogStep(asked, button), {dialog: asked, effect: 'ignore'}, button);
+    assert.deepEqual(exitDialogStep(EXIT_CLOSED, button), {dialog: EXIT_CLOSED, effect: 'pass'}, button);
+  }
+});
+
+test('exit dialog: the sources screen is unaffected, Circle closes it without asking', () => {
+  assert.deepEqual(exitDialogStep(EXIT_CLOSED, 'circle', true), {dialog: EXIT_CLOSED, effect: 'close-sources'});
+  for (const button of [...SHORTCUTS, 'stay', 'exit']) {
+    assert.deepEqual(exitDialogStep(EXIT_CLOSED, button, true), {dialog: EXIT_CLOSED, effect: 'sources'}, button);
+  }
+  // Closed first, asked on the next Circle.
+  assert.equal(exitDialogStep(EXIT_CLOSED, 'circle', false).effect, 'open');
+  // Odd input counts as a closed dialog.
+  for (const odd of [undefined, null, 7, {}]) assert.equal(exitDialogStep(odd, 'circle').effect, 'open', String(odd));
 });
 
 test('toggleSource: a new list in which that source is used or no longer; the others are the same objects', () => {
@@ -916,4 +1397,145 @@ test('createGameCache copes with odd input', () => {
   assert.deepEqual(cache.get({titleId: 'PPSA00001'}, {titles: 'x', sources: 7, catalogs: null}, [null, {id: 'a'}], {}, undefined), {titleId: 'PPSA00001'});
   assert.deepEqual(cache.get({}, {}, [], {}, null), {titleId: undefined});
   assert.deepEqual(cache.get(null, {}, [], {}, null), {titleId: null});
+});
+
+// What the scan of the installed games gives per title.
+const installed = (titleId, over) => ({titleId, platform: 'ps5', name: `Game ${titleId}`, installedVersion: '01.000.000', versionFileUri: null, ...over});
+const LIBRARY = [installed('PPSA00001'), installed('PPSA00002'), installed('PPSA00003'), installed('CUSA00004', {platform: 'ps4', installedVersion: '01.02'})];
+// The same library read again: new objects with the same content.
+const rescan = (change = titles => titles) => change(LIBRARY.map(title => ({...title})));
+
+test('mergeScan: nothing changed, so every title and the list itself are the objects they were', () => {
+  const merged = mergeScan(LIBRARY, rescan());
+  assert.equal(merged.titles, LIBRARY);
+  assert.deepEqual({added: merged.added, removed: merged.removed, changed: merged.changed}, {added: [], removed: [], changed: []});
+});
+
+test('mergeScan: a new version, a new name, a game installed, a game removed', () => {
+  const scanned = rescan(titles => [
+    {...titles[0], installedVersion: '01.050.000'},
+    titles[2],
+    {...titles[3], name: 'Renamed'},
+    installed('PPSA00009'),
+  ]);
+  const merged = mergeScan(LIBRARY, scanned);
+  assert.deepEqual(merged.titles.map(title => title.titleId), ['PPSA00001', 'PPSA00003', 'CUSA00004', 'PPSA00009'], 'in the order of the scan');
+  assert.deepEqual(merged.changed, ['PPSA00001', 'CUSA00004']);
+  assert.deepEqual(merged.added, ['PPSA00009']);
+  assert.deepEqual(merged.removed, ['PPSA00002']);
+  assert.equal(merged.titles[0], scanned[0], 'a changed title is the new object');
+  assert.equal(merged.titles[0].installedVersion, '01.050.000');
+  assert.equal(merged.titles[1], LIBRARY[2], 'an unchanged title is the object it was');
+  assert.equal(merged.titles[2].name, 'Renamed');
+  assert.notEqual(merged.titles, LIBRARY);
+  assert.equal(LIBRARY.length, 4, 'the list it was given is left alone');
+  // Every field of a title counts.
+  for (const field of ['platform', 'name', 'installedVersion', 'versionFileUri']) {
+    assert.deepEqual(mergeScan(LIBRARY, rescan(titles => [{...titles[0], [field]: 'x'}, ...titles.slice(1)])).changed, ['PPSA00001'], field);
+  }
+});
+
+test('mergeScan: a title whose files could not be read this time keeps what was known of it', () => {
+  const scanned = rescan(titles => [{...titles[0], name: 'PPSA00001', installedVersion: null}, ...titles.slice(1), installed('PPSA00009', {installedVersion: null})]);
+  const merged = mergeScan(LIBRARY, scanned, ['PPSA00001', 'PPSA00009']);
+  assert.equal(merged.titles[0], LIBRARY[0]);
+  assert.deepEqual(merged.changed, []);
+  // One that was not known before is taken as it was read.
+  assert.deepEqual(merged.added, ['PPSA00009']);
+  assert.equal(merged.titles[4], scanned[4]);
+});
+
+test('mergeScan: a scan without titles never empties the list; odd input is left out', () => {
+  for (const nothing of [[], null, undefined, 'x']) {
+    const merged = mergeScan(LIBRARY, nothing);
+    assert.equal(merged.titles, LIBRARY, String(nothing));
+    assert.deepEqual({added: merged.added, removed: merged.removed, changed: merged.changed, kept: merged.kept}, {added: [], removed: [], changed: [], kept: true});
+  }
+  assert.equal(mergeScan(LIBRARY, rescan()).kept, false);
+  const merged = mergeScan([null, 7, LIBRARY[0]], [null, {titleId: 5}, {...LIBRARY[0]}, installed('PPSA00009'), installed('PPSA00009', {name: 'twice'})]);
+  assert.deepEqual(merged.titles.map(title => title.titleId), ['PPSA00001', 'PPSA00009']);
+  assert.equal(merged.titles[0], LIBRARY[0]);
+  assert.deepEqual(mergeScan(null, [installed('PPSA00009')]).added, ['PPSA00009']);
+});
+
+test('replaceTitle: one title read again takes its place, or leaves the list when it is gone', () => {
+  const same = replaceTitle(LIBRARY, 'PPSA00002', {...LIBRARY[1]});
+  assert.equal(same.titles, LIBRARY);
+  assert.deepEqual({added: same.added, removed: same.removed, changed: same.changed}, {added: [], removed: [], changed: []});
+  const newer = {...LIBRARY[1], installedVersion: '01.070.000'};
+  const changed = replaceTitle(LIBRARY, 'PPSA00002', newer);
+  assert.deepEqual(changed.changed, ['PPSA00002']);
+  assert.equal(changed.titles[1], newer);
+  assert.equal(changed.titles[0], LIBRARY[0]);
+  assert.equal(changed.titles[2], LIBRARY[2]);
+  const gone = replaceTitle(LIBRARY, 'PPSA00002', null);
+  assert.deepEqual(gone.removed, ['PPSA00002']);
+  assert.deepEqual(gone.titles.map(title => title.titleId), ['PPSA00001', 'PPSA00003', 'CUSA00004']);
+  // A title that is not in the list, or one read under another ID: nothing happens.
+  assert.equal(replaceTitle(LIBRARY, 'PPSA77777', null).titles, LIBRARY);
+  assert.equal(replaceTitle(LIBRARY, 'PPSA77777', installed('PPSA77777')).titles, LIBRARY);
+  assert.equal(replaceTitle(LIBRARY, 'PPSA00002', installed('PPSA00003')).titles, LIBRARY);
+  // The last game goes too: this is what the owner asked about, not a scan that found nothing.
+  assert.deepEqual(replaceTitle([LIBRARY[0]], 'PPSA00001', null).titles, []);
+});
+
+test('focusAfter: the cursor stays on its game, or goes to the nearest row that is left', () => {
+  const rows = ['a', 'b', 'c', 'd', 'e'];
+  assert.equal(focusAfter(rows, [], 'c'), 'c');
+  assert.equal(focusAfter(rows, ['a', 'e'], 'c'), 'c');
+  assert.equal(focusAfter(rows, ['c'], 'c'), 'd', 'the row that moves up into its place');
+  assert.equal(focusAfter(rows, ['c', 'd'], 'c'), 'e');
+  assert.equal(focusAfter(rows, ['c', 'd', 'e'], 'c'), 'b', 'nothing below: the row above');
+  assert.equal(focusAfter(rows, ['e'], 'e'), 'd');
+  assert.equal(focusAfter(rows, rows, 'c'), null, 'no row left');
+  // The cursor was on no row of the list (another tab hides the game, or nothing was focused).
+  assert.equal(focusAfter(rows, ['c'], 'x'), 'x');
+  assert.equal(focusAfter(rows, ['x'], 'x'), 'a');
+  assert.equal(focusAfter(rows, ['c'], null), null);
+  for (const odd of [null, undefined, 'x']) assert.equal(focusAfter(odd, odd, 'c'), 'c', String(odd));
+  assert.equal(focusAfter(null, ['c'], 'c'), null);
+});
+
+test('progressLabel: which phase of a refresh is running, and how far it is', () => {
+  assert.equal(progressLabel({phase: 'scan', done: 34, total: 79}), 'SCANNING 34/79');
+  assert.equal(progressLabel({done: 12, total: 271}), 'REFRESHING 12/271');
+  assert.equal(progressLabel({phase: 'refresh', done: 0, total: 5}), 'REFRESHING 0/5');
+  for (const none of [null, undefined, 7, 'x']) assert.equal(progressLabel(none), null, String(none));
+  // The bar is the refresh's: reading the installed games takes a moment and has no bar.
+  assert.equal(progressFraction({phase: 'scan', done: 34, total: 79}), null);
+  assert.equal(progressFraction({phase: 'refresh', done: 1, total: 4}), 0.25);
+});
+
+test('createGameCache: a title the scan read anew is computed again, the others are not', () => {
+  const {calls, cache, all} = countingCache();
+  const state = cacheState();
+  const before = all(state);
+  calls.length = 0;
+  // The same content read again: the same title objects, nothing computed.
+  const same = mergeScan(CACHE_TITLES, CACHE_TITLES.map(title => ({...title}))).titles;
+  assert.equal(same, CACHE_TITLES);
+  all(state, CACHE_SOURCES, '13.60', same);
+  assert.deepEqual(calls, []);
+  // One game was updated on the console.
+  const merged = mergeScan(CACHE_TITLES, CACHE_TITLES.map((title, index) => (index === 1 ? {...title, installedVersion: '01.050.000'} : {...title})));
+  const after = all(state, CACHE_SOURCES, '13.60', merged.titles);
+  assert.deepEqual(calls, ['PPSA00002']);
+  assert.equal(after[1].installedVersion, '01.050.000');
+  assert.notEqual(after[1], before[1]);
+  assert.equal(after[0], before[0]);
+  assert.equal(after[2], before[2]);
+  // A game that was removed is forgotten: installed again, it is computed again.
+  calls.length = 0;
+  cache.forget(['PPSA00003', 'PPSA77777', null]);
+  cache.get(CACHE_TITLES[2], state, CACHE_SOURCES, CACHE_ADAPTERS, '13.60');
+  assert.deepEqual(calls, ['PPSA00003']);
+  cache.forget(null);
+});
+
+test('buildDebug: what the last scan of the installed games did, in numbers', () => {
+  const lastScan = {at: 1900000000000, ms: 42, added: 1, removed: 2, changed: 3, kept: false, titles: ['PPSA00001'], name: 'x'};
+  assert.deepEqual(buildDebug({lastScan}).lastScan, {at: 1900000000000, ms: 42, added: 1, removed: 2, changed: 3, kept: false});
+  assert.deepEqual(buildDebug({lastScan: {at: 5, ms: 'x', added: null, kept: 1}}).lastScan, {at: 5, ms: 0, added: 0, removed: 0, changed: 0, kept: false});
+  assert.equal(buildDebug({}).lastScan, null);
+  assert.equal(buildDebug({lastScan: 'x'}).lastScan, null);
 });

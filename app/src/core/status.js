@@ -15,11 +15,15 @@
 // `listedAs` keeps what the store wrote. Otherwise the entry is read as
 // written and `listedAs` is null. PS4 versions have two groups by themselves.
 //
+// A store entry carries `size` when the source states one; date and notes are
+// for official patches only.
+//
 // A source of kind 'notes' only adds text to official patches that are newer
 // than the installed version: its line appears when there is such a patch, and
-// it has no part in the status, the versions or the age of the game.
+// it has no part in the status, the versions or the age of the game. When two
+// notes sources have a text for one version, only one of them shows it.
 
-import { parseVersion, compareParts, parseFirmware, firmwareAtMost } from './version.js';
+import { parseVersion, compareParts, parseFirmware, firmwareAtMost, versionKey, longFormKey } from './version.js';
 
 function own(obj, key) {
   if (!obj || typeof obj !== 'object') return undefined;
@@ -74,12 +78,7 @@ function versionReader() {
     let hit = seen.get(text);
     if (hit === undefined) {
       const parts = parseVersion(text);
-      hit = null;
-      if (parts) {
-        let end = parts.length;
-        while (end > 1 && parts[end - 1] === 0) end--;
-        hit = { parts, key: parts.slice(0, end).join('.') };
-      }
+      hit = parts ? { parts, key: versionKey(parts) } : null;
       seen.set(text, hit);
     }
     return hit;
@@ -141,9 +140,9 @@ function knownVersions(installed, installedVersion, official) {
 // For a store version of exactly two groups 'A.B': the text of the known
 // version A.000.B, when that one is known and A.B.000 is not. null otherwise.
 function longForm(parsed, known) {
-  const parts = parsed.parts;
-  if (parts.length !== 2 || parts[1] === 0 || known.has(parsed.key)) return null;
-  const text = known.get(parts[0] + '.0.' + parts[1]);
+  const longKey = longFormKey(parsed.parts);
+  if (longKey === null || known.has(parsed.key)) return null;
+  const text = known.get(longKey);
   return text === undefined ? null : text;
 }
 
@@ -192,6 +191,8 @@ function groupByVersion(items, read, withFacts, known) {
     addUnique(group.regions, item.region);
     addUnique(group.notes, item.note);
     if (withFacts) addFacts(group, item);
+    // A store that states the size of what it lists: the first one stated for a version.
+    else if (group.size === null) group.size = textOrNull(item.size);
   }
   // No two ranked rows compare equal, so the order does not depend on the sort being stable.
   ranked.sort((a, b) => compareParts(b.parts, a.parts));
@@ -199,15 +200,19 @@ function groupByVersion(items, read, withFacts, known) {
 }
 
 // The entries of a notes line: for every official patch newer than the installed
-// version the first note written for that version (compared by value, '1.056'
-// is '01.056.000'), under the patch's own version text. Newest first.
+// version the first note written for that version, under the patch's own version text.
+// Newest first. A notes adapter stores a note under the text of the official version it
+// was picked for, so a note counts only when its version is, as written, the text of an
+// official patch: never read another way ('1.02' is not 01.000.002, nor 01.002.000 that
+// may only come out later). A note an older app version stored under the post's own
+// number ('1.02') is not shown; the next check of the source replaces it.
 function noteEntries(items, official, read) {
   const found = [];
   const seen = new Set();
   for (let i = 0; i < items.length; i++) {
     const item = items[i];
     if (!item || typeof item !== 'object') continue;
-    const parsed = read(item.version);
+    const parsed = official.texts.has(item.version) ? read(item.version) : null;
     const text = textOrNull(item.text);
     if (!parsed || text === null || seen.has(parsed.key)) continue;
     const patch = official.byKey.get(parsed.key);
@@ -235,19 +240,49 @@ function noteEntries(items, official, read) {
   return entries;
 }
 
+// Two notes sources with a text for one version: one of them is shown, the longer text, the source
+// listed first among equals (the notes kept are never teasers: the adapters drop those). The other
+// line loses that entry. A line that had notes and lost them all says nothing of its own and is
+// left out; a checked line that had none says so ('no-data'). Changes the lines in place and
+// returns the ones to keep.
+function oneNotePerVersion(notesLines) {
+  // The entries' versions are the official patches' own texts: one text per patch.
+  const shown = new Map();
+  for (let i = 0; i < notesLines.length; i++) {
+    const entries = notesLines[i].entries;
+    for (let j = 0; j < entries.length; j++) {
+      const best = shown.get(entries[j].version);
+      if (!best || entries[j].notes.length > best.notes.length) shown.set(entries[j].version, entries[j]);
+    }
+  }
+  const kept = [];
+  for (let i = 0; i < notesLines.length; i++) {
+    const line = notesLines[i];
+    const had = line.entries.length;
+    line.entries = line.entries.filter(entry => shown.get(entry.version) === entry);
+    if (had > 0 && line.entries.length === 0) continue;
+    if (line.state === 'ok' && line.entries.length === 0) line.state = 'no-data';
+    kept.push(line);
+  }
+  return kept;
+}
+
 // Official patches of every enabled official source, one per version, in the
-// order first seen, and the same patches by version key. When sources disagree
+// order first seen, the same patches by version key, and every version text the sources
+// write (what a note is matched with, see noteEntries). When sources disagree
 // on the required firmware the higher one is kept. With ignoreFirmware no patch
 // requires any.
 function mergeOfficial(lists, read, ignoreFirmware) {
   const merged = [];
   const byKey = new Map();
+  const texts = new Set(); // every official version text, as each source writes it
   for (let i = 0; i < lists.length; i++) {
     for (let j = 0; j < lists[i].length; j++) {
       const patch = lists[i][j];
       if (!patch || typeof patch !== 'object') continue;
       const parsed = read(patch.version);
       if (!parsed) continue;
+      texts.add(patch.version);
       const required = !ignoreFirmware && parseFirmware(patch.requiredFirmware) ? patch.requiredFirmware : null;
       const found = byKey.get(parsed.key);
       if (!found) {
@@ -259,7 +294,7 @@ function mergeOfficial(lists, read, ignoreFirmware) {
       }
     }
   }
-  return { merged, byKey };
+  return { merged, byKey, texts };
 }
 
 // The higher of two versions ({version, parts}), the first seen among equals.
@@ -311,7 +346,8 @@ export function computeGame(title, state, sources, adapters, firmware) {
 
   const known = ps4 ? null : knownVersions(installed, installedVersion, official);
 
-  const lines = [];
+  let lines = [];
+  const notesLines = [];
   let bestStore = null;
   let storeNewer = false;
   let comparable = false;
@@ -320,11 +356,12 @@ export function computeGame(title, state, sources, adapters, firmware) {
   for (let i = 0; i < sourceData.length; i++) {
     const s = sourceData[i];
     if (s.kind === 'notes') {
-      // Nothing to say without a newer official patch. Checked, with no note for one: no data.
+      // Nothing to say without a newer official patch. The state is settled with the other notes
+      // sources (oneNotePerVersion).
       if (!officialNewer) continue;
-      const entries = noteEntries(s.data.items, official, read);
-      const state = s.data.state === 'ok' && entries.length === 0 ? 'no-data' : s.data.state;
-      lines.push({ sourceId: s.source.id, kind: s.kind, state, stale: s.data.stale, entries });
+      const line = { sourceId: s.source.id, kind: s.kind, state: s.data.state, stale: s.data.stale, entries: noteEntries(s.data.items, official, read) };
+      lines.push(line);
+      notesLines.push(line);
       continue;
     }
     const isOfficial = s.kind === 'official';
@@ -356,6 +393,10 @@ export function computeGame(title, state, sources, adapters, firmware) {
     lines.push({ sourceId: s.source.id, kind: s.kind, state: s.data.state, stale: s.data.stale, entries });
     counted += 1;
     if (s.data.checkedAt < checkedAt) checkedAt = s.data.checkedAt;
+  }
+  if (notesLines.length > 0) {
+    const keptNotes = oneNotePerVersion(notesLines);
+    lines = lines.filter(line => line.kind !== 'notes' || keptNotes.indexOf(line) >= 0);
   }
 
   let status = 'unknown';

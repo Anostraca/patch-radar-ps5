@@ -8,12 +8,13 @@ RecompStore. Repository: `https://github.com/Anostraca/patch-radar-ps5`.
 | File | Size |
 |---|---|
 | `app/sce_sys/icon0.png` (home-screen tile, store icon) | 512×512 PNG |
+| `app/sce_sys/icon0.dds` (the same tile in the DDS form retail titles ship for system UI) | 512×512 DDS, BC7 |
 | `app/sce_sys/pic0.png`, `app/sce_sys/pic1.png` (home-screen background, splash) | 1920×1080 PNG |
 | `app/sce_sys/pic0.dds`, `app/sce_sys/pic1.dds` (the same, as the home screen reads them) | 3840×2160 DDS, BC7; both or neither |
 | Screenshots taken on the PS5 (RecompStore: up to 4; README: `docs/img/`) | as captured |
 | Backdrop (RecompStore) | 16:9, best 3840×2160 |
 
-`scripts/make-art.py` generates the tile and background files. ShadowMountPlus copies tile art
+`scripts/make-art.py` generates the tile (PNG and DDS) and background files. ShadowMountPlus copies tile art
 only when it first registers a title: art changed later does not appear on consoles that
 already have the tile.
 
@@ -23,7 +24,7 @@ already have the tile.
    into `sce_sys/param.json`, together with `titleId`.
 2. `npm test`, then `scripts/make-release.sh` (it runs `scripts/build.sh`). Output:
    `release/PPSA99562.zip`, whose top folder is `PPSA99562/` (`eboot.bin`, `sce_sys/param.json`,
-   `sce_sys/icon0.png`, `notices/`, ...), plus `release/SHA256SUMS` and `release/param.json` (a
+   `sce_sys/icon0.png`, `sce_sys/icon0.dds`, `notices/`, ...), plus `release/SHA256SUMS` and `release/param.json` (a
    copy of the generated `sce_sys/param.json`). The zip is reproducible: an unchanged tree gives
    the same sha256. Check with `unzip -l release/PPSA99562.zip | head`.
 3. Optional: `scripts/make-release.sh --with-exfat` also writes
@@ -87,7 +88,7 @@ scanned on VirusTotal. House rule: "No links to ROMs, ISOs, game files or anythi
 | Title ID | PPSA99562 |
 | Version | 01.000.000 |
 | Release file pattern | `PPSA99562.zip` |
-| Blurb (≤160) | Know when newer versions of your installed games exist. Version data only: no downloads, no links. |
+| Blurb (≤160) | Know when newer versions of your installed games exist. Version data only: no downloads, no download links. |
 | Description (≤6000) | below |
 | Credits | Built on PS5 React — created by half144 and PS5 React contributors (https://github.com/half144/ps5-react). Inter and Chakra Petch fonts (SIL OFL 1.1). Interface sounds derived from Google's Material Design sound resources (CC BY 4.0). Original menu music. |
 | Links (up to 3) | repository; `DISCLAIMER.md`; issues |
@@ -99,12 +100,13 @@ Description:
 > exists. For every installed PS5 and PS4 game it shows the installed version, the newest
 > official version with its date, size and required firmware (with a warning when it needs a
 > newer firmware than your console has), and the newest version named by community version
-> lists, with format and region. PS4 games get a short official change-log preview; PS5 games
-> can get a short unofficial patch-notes preview.
+> lists, with format, region and, where given, size. PS4 games get a short official change-log preview; PS5 games
+> (and, with an optional source, PS4 games) can get a short unofficial patch-notes preview.
 >
 > It is a version checker, not a store: it never downloads, installs or links to game content,
-> stores no links, and only looks at games you have installed. Every source is optional and can
-> be switched off on the Sources screen. The list is drawn from a local cache and refreshed in
+> stores no download links, and only looks at games you have installed. Every source is
+> optional and can be switched on or off on the Sources screen; a few more sources are
+> available but off by default. The list is drawn from a local cache and refreshed in
 > the background every hour, or on request.
 >
 > Requires a console that already runs homebrew. Free software under GPL-3.0-or-later, provided

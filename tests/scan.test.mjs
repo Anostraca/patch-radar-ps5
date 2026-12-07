@@ -2,7 +2,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import {scanInstalled} from '../app/src/core/scan.js';
+import {createScan, scanInstalled, scanTitle} from '../app/src/core/scan.js';
 import {createFakeFs} from './helpers/fake-fs.mjs';
 
 const APP_DB = '/system_data/priv/mms/app.db';
@@ -327,6 +327,97 @@ test('PS5 titles are not looked up in the PS4 appmeta folder and have no debug e
 });
 
 // The fake file system is shared with later tasks; pin the behaviour they rely on.
+
+// A scan in steps: what the app runs across several frames.
+const stepsOf = scan => {
+  const seen = [];
+  let guard = 0;
+  while (!scan.step()) {
+    seen.push(scan.done);
+    assert.ok(++guard < 100, 'the scan ends');
+  }
+  return seen;
+};
+
+test('createScan: one title per step, and the same result as scanInstalled', () => {
+  const files = tree();
+  files[sfoPath('CUSA90002')] = sfoText({APP_VER: '01.07', TITLE: 'Lanternfall'});
+  files['/user/app/CUSA90001/x'] = '';
+  const options = {ownTitleId: 'PPSA99562'};
+  const scan = createScan(createFakeFs(files), options);
+  assert.equal(scan.total, 5);
+  assert.equal(scan.done, 0);
+  // Five titles, then app.db (CUSA90001 has no param.sfo) in a step of its own.
+  assert.deepEqual(stepsOf(scan), [1, 2, 3, 4, 5]);
+  assert.equal(scan.done, 5);
+  assert.equal(scan.step(), true, 'a finished scan stays finished');
+  const {failed, ...result} = scan.result();
+  assert.deepEqual(result, scanInstalled(createFakeFs(files), options));
+  assert.deepEqual(failed, ['PPSA00001'], 'the title whose param.json could not be read');
+  assert.equal(scan.result().titles, scan.result().titles, 'the result is made once');
+});
+
+test('createScan: reads the folder list at once and each file in its own step', () => {
+  const fs = createFakeFs(tree());
+  const scan = createScan(fs, {ownTitleId: 'PPSA99562'});
+  assert.deepEqual(fs.calls.map(call => call.op), ['readDir']);
+  scan.step();
+  assert.equal(fs.calls.length, 2);
+  assert.equal(fs.calls[1].path, sfoPath('CUSA90002'));
+  scan.step();
+  assert.equal(fs.calls.length, 3);
+});
+
+test('createScan: without titles it is finished at the first step', () => {
+  const none = createScan(createFakeFs({}), {ownTitleId: 'PPSA99562'});
+  assert.equal(none.total, 0);
+  assert.equal(none.step(), true);
+  assert.deepEqual(none.result().titles, []);
+  assert.equal(none.result().errors.length, 1);
+  assert.deepEqual(none.result().failed, []);
+  const empty = createScan(createFakeFs({'/user/app/NPXS40172/x': ''}), {});
+  assert.equal(empty.step(), true);
+  assert.deepEqual(empty.result(), {titles: [], errors: [], debug: {ps4: []}, failed: []});
+});
+
+test('createScan: a PS4 title is failed only when neither of its files could be read', () => {
+  const files = tree();
+  files['/user/app/CUSA90001/x'] = '';
+  files[sfoPath('CUSA90001')] = sfoText({APP_VER: '01.03', TITLE: 'Dreamtide'});
+  delete files[APP_DB];
+  const scan = createScan(createFakeFs(files), {ownTitleId: 'PPSA99562'});
+  stepsOf(scan);
+  assert.deepEqual(scan.result().failed, ['CUSA90002', 'PPSA00001']);
+});
+
+test('scanTitle: one title read again, as the scan reads it', () => {
+  const fs = createFakeFs(tree());
+  const all = scanInstalled(createFakeFs(tree()), {ownTitleId: 'PPSA99562'});
+  const kcd = scanTitle(fs, 'PPSA21704');
+  assert.deepEqual(kcd, {present: true, title: all.titles.find(title => title.titleId === 'PPSA21704'), errors: [], debug: {ps4: []}, failed: false});
+  assert.deepEqual(fs.calls.map(call => `${call.op} ${call.path}`), ['readDir /user/app', 'readFile /user/appmeta/PPSA21704/param.json']);
+  // Its version changed on the console since.
+  fs.writeFile('/user/appmeta/PPSA21704/param.json', KCD_PARAM.replace('01.052.000', '01.060.000'));
+  assert.equal(scanTitle(fs, 'PPSA21704').title.installedVersion, '01.060.000');
+  // A PS4 title: param.sfo, then app.db when that gave no version.
+  const ps4 = scanTitle(fs, 'CUSA90002');
+  assert.deepEqual(ps4.title, all.titles.find(title => title.titleId === 'CUSA90002'));
+  assert.deepEqual(ps4.debug.ps4.map(entry => `${entry.titleId} ${entry.method}`), ['CUSA90002 appdb']);
+  assert.equal(scanTitle(fs, 'CUSA90002', {ps4AppDb: false}).title.installedVersion, null);
+});
+
+test('scanTitle: a title that is gone, a title that cannot be read, a folder list that cannot be read', () => {
+  const fs = createFakeFs(tree());
+  assert.deepEqual(scanTitle(fs, 'PPSA55555'), {present: false, title: null, errors: [], debug: {ps4: []}, failed: false});
+  assert.equal(fs.calls.length, 1, 'nothing of a title that is gone is read');
+  for (const odd of ['NPXS40172', 'FAKE77031', '', null, undefined, 7]) assert.equal(scanTitle(fs, odd).present, false, String(odd));
+  const broken = scanTitle(fs, 'PPSA00001');
+  assert.equal(broken.present, true);
+  assert.equal(broken.failed, true);
+  assert.equal(broken.errors.length, 1);
+  fs.failOn('readDir', '/user/app', 'Input/output error');
+  assert.deepEqual(scanTitle(fs, 'PPSA21704'), {present: null, title: null, errors: ['fs.readDir /user/app: Input/output error'], debug: {ps4: []}, failed: true});
+});
 
 test('fake-fs: directories are implied by file paths', () => {
   const fs = createFakeFs({'/a/b/one.txt': 'héllo', '/a/two.txt': ''});

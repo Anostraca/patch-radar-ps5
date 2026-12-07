@@ -107,6 +107,179 @@ done
 # "updates-helper:" (the project's earlier name) so that checkouts patched before the rename stay
 # recognised and are never patched twice.
 
+# --- utc-offset patch (v2): DeviceInfo.utcOffsetMinutes, the local time's offset from UTC ---------
+# The runtime has no Date objects, so the app cannot tell the console's local time; this reports the
+# offset (minutes east of UTC, summer time included; null when unknown) for the header clock. PS5: the
+# console's own conversion, sceKernelConvertUtcToLocaltime, imported from libkernel like the other
+# kernel calls the framework makes, and libc's localtime as a second witness; both logged. The desktop
+# preview: the Mac's zone (localtime_r, tm_gmtoff). Asked on every DeviceInfo.get(), so a summer-time
+# switch shows at the next call.
+# v2: v1 looked the conversion up through the framework's OptionalSymbol (dlopen of a module name,
+# dlsym), which found nothing on firmware 13.60, not even sceKernelGetHwModelName. The import adds no
+# load condition: the title's own sce_module/libc.prx imports the same function from libkernel.
+# This runs before the numeric-firmware patch, which shares two of these files: a file that lacks the
+# v2 marker is patched from its pristine text (git HEAD of the pinned checkout), so a checkout with v1
+# is upgraded in place, and the numeric-firmware patch below then finds its marker gone and applies
+# itself again. Every piece of source this patch replaces must be there exactly once, or no file is
+# written.
+UTC_FILES=(native/shared/host_api.hpp native/shared/host_api.cpp native/ps5/host_platform.cpp native/desktop/host_platform.cpp)
+UTC_MARKER='updates-helper: utc offset v2'
+utc_patched() {
+  local f
+  for f in "${UTC_FILES[@]}"; do grep -qF "$UTC_MARKER" "$R/$f" 2>/dev/null || return 1; done
+}
+if ! utc_patched; then
+  UTC_PRISTINE=$(mktemp -d)
+  for f in "${UTC_FILES[@]}"; do
+    [ -f "$R/$f" ] || { rm -rf "$UTC_PRISTINE"; die "utc-offset patch: $R/$f is missing (framework changed)"; }
+    mkdir -p "$UTC_PRISTINE/$(dirname "$f")"
+    git -C "$R" show "HEAD:$f" > "$UTC_PRISTINE/$f" \
+      || { rm -rf "$UTC_PRISTINE"; die "utc-offset patch: cannot read the pristine $f from $R (not the pinned git checkout?)"; }
+  done
+  perl - "$UTC_MARKER" "$UTC_PRISTINE" "$R" "${UTC_FILES[@]}" <<'PERL' || { rm -rf "$UTC_PRISTINE"; die "utc-offset patch: the expected lines were not found in ${UTC_FILES[*]} (framework changed); the files were left as they were"; }
+my ($marker, $pristine_dir, $root, $header_rel, $api_rel, $ps5_rel, $desktop_rel) = @ARGV;
+my %edits;
+
+# --- native/shared/host_api.hpp: the field, after the firmware ---
+my $field_anchor = "  int cpu_temperature = -1;";
+my $field = <<'CPP';
+  // updates-helper: utc offset v2. Minutes east of UTC of the local time now, summer time included
+  // (60 in CET, 120 in CEST); kUnknownUtcOffset when it cannot be told (null in JavaScript).
+  static constexpr int kUnknownUtcOffset = INT32_MIN;
+  int utc_offset_minutes = kUnknownUtcOffset;
+CPP
+$edits{$header_rel} = [[$field_anchor, $field . $field_anchor]];
+
+# --- native/shared/host_api.cpp: DeviceInfo.get().utcOffsetMinutes ---
+my $js_anchor = qq{  JS_SetPropertyStr(ctx, object, "consoleId", known(ctx, info.console_id));\n};
+my $js_field = <<'CPP';
+  // updates-helper: utc offset v2.
+  JS_SetPropertyStr(ctx, object, "utcOffsetMinutes", info.utc_offset_minutes == host::DeviceInfo::kUnknownUtcOffset
+                                                          ? JS_NULL : JS_NewInt32(ctx, info.utc_offset_minutes));
+CPP
+$edits{$api_rel} = [[$js_anchor, $js_anchor . $js_field]];
+
+# --- native/ps5/host_platform.cpp: the two witnesses ---
+my $function = "void device_info(DeviceInfo& info) {\n";
+my $helpers = <<'CPP';
+// updates-helper: utc offset v2. The console's conversion of an instant to its local clock, the clock
+// games show, summer time included (phantomptr/ps5upload calls it with these four arguments). Imported
+// from libkernel like the calls above: the title's sce_module/libc.prx imports it from there as well,
+// so it is there wherever the title starts. The two trailing outputs are laid out differently in the
+// descriptions there are (a 16-byte timesec, a 4- or 8-byte dst), so they get oversized zeroed buffers
+// and only `local` is used.
+extern "C" int sceKernelConvertUtcToLocaltime(std::time_t utc, std::time_t* local, void* timesec, void* dst_sec);
+
+namespace {
+// updates-helper: utc offset v2. The local time's offset from UTC, from two witnesses: the console's
+// conversion above, and libc's localtime (the system libc's, whose own libc.prx imports that same
+// conversion), read from its date and time fields only. The conversion is used when it answers; the
+// log line says which one answered and whether the other agreed. Asked on every call, so a summer-time
+// switch or a new zone shows at the next DeviceInfo.get(); logged at the first call and again whenever
+// what was read changes.
+
+// Seconds east of UTC as whole minutes within -14:00..+14:00, or DeviceInfo::kUnknownUtcOffset.
+int utc_offset_from_seconds(long long seconds) {
+  if (seconds % 60 != 0 || seconds < -14LL * 3600 || seconds > 14LL * 3600) return DeviceInfo::kUnknownUtcOffset;
+  return static_cast<int>(seconds / 60);
+}
+
+// Days from 1970-01-01 to a date of the Gregorian calendar (month 1..12).
+long long days_from_civil(long long year, int month, int day) {
+  year -= month <= 2 ? 1 : 0;
+  const long long era = (year >= 0 ? year : year - 399) / 400;
+  const long long year_of_era = year - era * 400;
+  const long long day_of_year = (153 * (month > 2 ? month - 3 : month + 9) + 2) / 5 + day - 1;
+  const long long day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+  return era * 146097 + day_of_era - 719468;
+}
+
+int utc_offset_minutes() {
+  constexpr int unknown = DeviceInfo::kUnknownUtcOffset;
+  const std::time_t now = std::time(nullptr);
+  alignas(16) unsigned char timesec[64] = {}, dst_sec[64] = {};
+  std::time_t local = 0;
+  const int convert_rc = sceKernelConvertUtcToLocaltime(now, &local, timesec, dst_sec);
+  const long long convert_seconds = static_cast<long long>(local) - static_cast<long long>(now);
+  const int converted = convert_rc == 0 ? utc_offset_from_seconds(convert_seconds) : unknown;
+  std::tm fields{};
+  const bool libc_ok = localtime_r(&now, &fields) != nullptr;
+  const long long libc_seconds = libc_ok
+    ? days_from_civil(fields.tm_year + 1900LL, fields.tm_mon + 1, fields.tm_mday) * 86400 + fields.tm_hour * 3600LL +
+        fields.tm_min * 60LL + fields.tm_sec - static_cast<long long>(now)
+    : 0;
+  const int from_libc = libc_ok ? utc_offset_from_seconds(libc_seconds) : unknown;
+  const int chosen = converted != unknown ? converted : from_libc;
+
+  char line[320], verdict[128];
+  if (chosen == unknown) std::snprintf(verdict, sizeof verdict, "unknown");
+  else if (chosen == converted)
+    std::snprintf(verdict, sizeof verdict, "%+d min from sceKernelConvertUtcToLocaltime (libc localtime %s)", chosen,
+                  from_libc == converted ? "agrees" : "disagrees; the conversion is used");
+  else std::snprintf(verdict, sizeof verdict, "%+d min from libc localtime (the conversion gave none)", chosen);
+  std::snprintf(line, sizeof line,
+                "[PS5-REACT] utc offset %s (conversion: rc=0x%08x local-utc=%llds; libc localtime: %s local-utc=%llds)",
+                verdict, static_cast<unsigned>(convert_rc), convert_seconds, libc_ok ? "ok" : "failed", libc_seconds);
+  static char logged[sizeof line] = "";
+  if (std::strcmp(line, logged) != 0) {
+    std::snprintf(logged, sizeof logged, "%s", line);
+    async_log::write("%s", line);
+  }
+  return chosen;
+}
+} // namespace
+
+CPP
+my $call_anchor = qq{  std::snprintf(info.console_id, sizeof info.console_id, "%s", console_id());\n};
+my $call = "  info.utc_offset_minutes = utc_offset_minutes(); // updates-helper: utc offset v2\n";
+$edits{$ps5_rel} = [[$function, $helpers . $function], [$call_anchor, $call_anchor . $call]];
+
+# --- native/desktop/host_platform.cpp: the Mac's own zone ---
+my $include_anchor = "#include <cstring>\n\nextern char** environ;\n";
+my $include = "#include <cstring>\n#include <ctime> // updates-helper: utc offset v2 (localtime_r)\n\nextern char** environ;\n";
+my $desktop_anchor = "  environment_console_id(info.console_id, sizeof info.console_id);\n";
+my $desktop_code = <<'CPP';
+  // updates-helper: utc offset v2. The Mac's own zone, summer time included, stands in for the console's.
+  const std::time_t now = std::time(nullptr);
+  std::tm local{};
+  if (localtime_r(&now, &local) && local.tm_gmtoff % 60 == 0 && local.tm_gmtoff >= -14L * 3600 &&
+      local.tm_gmtoff <= 14L * 3600)
+    info.utc_offset_minutes = static_cast<int>(local.tm_gmtoff / 60);
+CPP
+$edits{$desktop_rel} = [[$include_anchor, $include], [$desktop_anchor, $desktop_anchor . $desktop_code]];
+
+# Each file that lacks the v2 marker is patched from its pristine text; all are written or none.
+my %patched;
+for my $rel ($header_rel, $api_rel, $ps5_rel, $desktop_rel) {
+  local $/;
+  open(my $current, '<', "$root/$rel") or die "cannot read $root/$rel\n";
+  my $now = <$current>;
+  close $current;
+  next if index($now, $marker) >= 0;
+  open(my $in, '<', "$pristine_dir/$rel") or die "cannot read the pristine $rel\n";
+  my $text = <$in>;
+  close $in;
+  for my $edit (@{$edits{$rel}}) {
+    my ($old, $new) = @$edit;
+    my $at = index($text, $old);
+    exit 3 if $at < 0 || index($text, $old, $at + 1) >= 0;
+    substr($text, $at, length $old) = $new;
+  }
+  $patched{"$root/$rel"} = $text;
+}
+for my $file (sort keys %patched) {
+  open(my $out, '>', "$file.patching") or die "cannot write $file.patching\n";
+  print $out $patched{$file};
+  close $out or die "cannot write $file.patching\n";
+}
+for my $file (sort keys %patched) {
+  rename("$file.patching", $file) or die "cannot replace $file\n";
+}
+PERL
+  rm -rf "$UTC_PRISTINE"
+  utc_patched || die "utc-offset patch: ${UTC_FILES[*]} in $R are still not at v2"
+fi
+
 # --- numeric-firmware patch (v2): DeviceInfo.firmware is the console's own firmware version ---
 # sceKernelGetSystemSwVersion, which the framework asks, answers with another version line
 # (13.590.001 on firmware 13.60.00.07; 12.590.001 on 11.60), so it is only the last resort. The

@@ -42,9 +42,17 @@ loop_unpatched() {
   for f in "${LOOP_PATCHED[@]}"; do grep -qF 'updates-helper: sound loop v2' "$f" 2>/dev/null || return 0; done
   return 1
 }
+# The framework sources that setup-toolchain.sh patches for DeviceInfo.utcOffsetMinutes (the header clock). "v2":
+# a checkout that carries the first version of the patch counts as unpatched and is upgraded by the setup.
+UTC_PATCHED=("$R/native/shared/host_api.hpp" "$R/native/shared/host_api.cpp" "$R/native/ps5/host_platform.cpp" "$R/native/desktop/host_platform.cpp")
+utc_unpatched() {
+  local f
+  for f in "${UTC_PATCHED[@]}"; do grep -qF 'updates-helper: utc offset v2' "$f" 2>/dev/null || return 0; done
+  return 1
+}
 
 # Setup check: a missing checkout or venv, or a checkout without one of the patches, is prepared first.
-if [ ! -d "$R" ] || [ ! -x "$R/.venv/bin/python3" ] || unpatched || firmware_unpatched || pool_unpatched || stats_unpatched || loop_unpatched; then
+if [ ! -d "$R" ] || [ ! -x "$R/.venv/bin/python3" ] || unpatched || firmware_unpatched || pool_unpatched || stats_unpatched || loop_unpatched || utc_unpatched; then
   "$HERE/setup-toolchain.sh"
 fi
 if unpatched; then
@@ -72,9 +80,30 @@ if loop_unpatched; then
   echo "build: the menu music could not loop (and its clip exceeds the 10 s cap), so nothing was built" >&2
   exit 1
 fi
+if utc_unpatched; then
+  echo "build: ${UTC_PATCHED[*]} lack the utc-offset patch (v2) after setup-toolchain.sh;" >&2
+  echo "build: the header clock would never show, so nothing was built" >&2
+  exit 1
+fi
 
 cd "$R"
 PATH="$R/.venv/bin:$PATH" python3 tools/cli.py build --app-dir "$ROOT/app"
 
 [ -f "$R/dist/$TITLE_ID/eboot.bin" ] || { echo "build: $R/dist/$TITLE_ID/eboot.bin is missing" >&2; exit 1; }
+# Retail titles ship the tile as icon0.dds too (system UI such as the control center's bar is expected to read it); the framework's check (PASS line above)
+# covers icon0.png and the backgrounds only. Same layout as a retail title: 512x512 BC7_UNORM, DX10
+# header, one mip level.
+ICON_DDS=$R/dist/$TITLE_ID/sce_sys/icon0.dds
+cmp -s "$ROOT/app/sce_sys/icon0.dds" "$ICON_DDS" \
+  || { echo "build: $ICON_DDS is missing or differs from app/sce_sys/icon0.dds" >&2; exit 1; }
+"$R/.venv/bin/python3" -I - "$ICON_DDS" <<'PY' || { echo "build: $ICON_DDS is not a 512x512 BC7 DDS" >&2; exit 1; }
+import struct, sys
+data = open(sys.argv[1], "rb").read()
+height, width = struct.unpack_from("<II", data, 12)
+dxgi, dimension, _, count, _ = struct.unpack_from("<5I", data, 128)
+ok = (len(data) == 262292 and data[:4] == b"DDS " and data[84:88] == b"DX10" and (width, height) == (512, 512)
+      and struct.unpack_from("<I", data, 28)[0] == 1 and (dxgi, dimension, count) == (98, 3, 1))
+sys.exit(0 if ok else 1)
+PY
+echo "icon0.dds: 512x512 BC7_UNORM, $(stat -f%z "$ICON_DDS") bytes"
 echo "dist: $R/dist/$TITLE_ID"

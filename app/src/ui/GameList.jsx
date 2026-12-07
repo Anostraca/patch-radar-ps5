@@ -3,9 +3,11 @@
 import {memo, useCallback, useEffect} from 'react';
 import {View, Text, ScrollView, VirtualList, useIsFocused} from '@ps5-react/core';
 import {clip, gameLabel, rowStatus} from './format.js';
+import {Glyph} from './Hint.jsx';
+import {newestInFormat} from './model.js';
 
-const ROW_HEIGHT = 44; // logical px; must match h-[44px] of the row
-// The viewport is eleven whole rows tall (11 * 44, h-[484px] below) and stops on row starts
+const ROW_HEIGHT = 42; // logical px; must match h-[42px] of the row
+// The viewport is eleven whole rows tall (11 * 42, h-[462px] below) and stops on row starts
 // (revealSnap + scrollAnchor on every row), so no row is ever drawn cut in half.
 const NAME_BYTES = 120;
 
@@ -29,7 +31,7 @@ function Piece({tone, text}) {
 // Inside the focusable row: tells the app which game is under the cursor, also when the game shown
 // by the focused row changes without a focus move. The name takes the room the status leaves; the
 // status stands at the right edge.
-function RowContent({game, onFocusTitle}) {
+function RowContent({game, format, onFocusTitle}) {
   const focused = useIsFocused();
   const titleId = game.titleId;
   useEffect(() => {
@@ -38,42 +40,48 @@ function RowContent({game, onFocusTitle}) {
   return (
     <>
       <Text className="flex-1 font-inter text-row text-fg truncate">{clip(gameLabel(game), NAME_BYTES)}</Text>
-      {rowStatus(game).map((piece, index) => <Piece key={index} tone={piece.tone} text={piece.text} />)}
+      {rowStatus(game, newestInFormat(game, format)).map((piece, index) => <Piece key={index} tone={piece.tone} text={piece.text} />)}
     </>
   );
 }
 
 // `game` is a GameView; the app hands out the same object while nothing about the game changed,
 // so an unchanged row is not drawn again. The row under the cursor has a bar at its left edge and
-// a tinted ground.
-const GameRow = memo(function GameRow({game, onFocusTitle}) {
+// a tinted ground. The row answers to its title ID, so that the app can put the cursor back on a
+// game whose row moved (see App.jsx).
+const GameRow = memo(function GameRow({game, format, onFocusTitle}) {
   return (
-    <View focusable scrollAnchor onFocus={() => onFocusTitle(game.titleId)}
-      className="flex-1 h-[44px] flex-row items-center gap-[6px] pl-3 pr-4 border-l-4 border-transparent
+    <View focusable scrollAnchor focusKey={game.titleId} onFocus={() => onFocusTitle(game.titleId)}
+      className="flex-1 h-[42px] flex-row items-center gap-[6px] pl-3 pr-4 border-l-4 border-transparent
         focused:border-neon focused:bg-neon/15">
-      <RowContent game={game} onFocusTitle={onFocusTitle} />
+      <RowContent game={game} format={format} onFocusTitle={onFocusTitle} />
     </View>
   );
 });
 
 /**
- * @param {{rows: object[], emptyText: string, onFocusTitle: (titleId: string | null) => void}} props
- *   `rows` are GameViews in display order; `onFocusTitle` must be stable.
+ * @param {{rows: object[], format: string, emptyText: string, emptyButton?: string | null,
+ *   onFocusTitle: (titleId: string | null) => void}} props
+ *   `rows` are GameViews in display order; `onFocusTitle` must be stable. `format` is the format
+ *   filter's value: with one chosen a row shows the newest version in that format. `emptyButton`: the
+ *   button that hides the selected game, named after `emptyText` when the list of hidden games is empty.
  */
-export const GameList = memo(function GameList({rows, emptyText, onFocusTitle}) {
-  const renderItem = useCallback(({item}) => <GameRow game={item} onFocusTitle={onFocusTitle} />, [onFocusTitle]);
+export const GameList = memo(function GameList({rows, format, emptyText, emptyButton = null, onFocusTitle}) {
+  const renderItem = useCallback(({item}) => <GameRow game={item} format={format} onFocusTitle={onFocusTitle} />, [format, onFocusTitle]);
 
   if (rows.length === 0) {
     // Always something focusable: without a focused element the buttons do not reach the screen.
     return (
       <View focusable autoFocus onFocus={() => onFocusTitle(null)}
-        className="h-[44px] justify-center pl-3 pr-4 border-l-4 border-transparent focused:border-neon">
-        <Text className="font-inter text-table text-dim truncate">{emptyText}</Text>
+        className="h-[42px] flex-row items-center gap-[10px] pl-3 pr-4 border-l-4 border-transparent focused:border-neon">
+        <Text className="font-inter text-table text-dim">{emptyText}</Text>
+        {emptyButton ? <Glyph button={emptyButton} /> : null}
+        {emptyButton ? <Text className="font-inter text-table text-dim">hides the selected game.</Text> : null}
       </View>
     );
   }
   return (
-    <ScrollView className="h-[484px]" revealSnap revealInsets={{top: 0, bottom: 0}}>
+    <ScrollView className="h-[462px]" revealSnap revealInsets={{top: 0, bottom: 0}}>
       <VirtualList data={rows} keyExtractor={keyOf} renderItem={renderItem} itemHeight={ROW_HEIGHT} />
     </ScrollView>
   );

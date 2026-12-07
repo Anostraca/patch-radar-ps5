@@ -52,8 +52,8 @@ function titleAdapter(type, answer, {kind = 'store', appliesTo = () => true, nee
     ...(needsOfficialNewer === undefined ? {} : {needsOfficialNewer}),
     calls,
     appliesTo,
-    fetchTitle(src, http, installed) {
-      calls.push({source: src, http, title: installed});
+    fetchTitle(src, http, installed, hint) {
+      calls.push({source: src, http, title: installed, hint});
       return answer(src, http, installed);
     },
   };
@@ -581,6 +581,31 @@ test('run: a notes result lands in state.titles[titleId][sourceId].notes, well-f
   assert.deepEqual(env.onDisk(), env.state());
 });
 
+test('run: a notes source is handed the official versions the cache holds when its job starts', async () => {
+  const crazy = notesAdapter();
+  const store = titleAdapter('store', () => ({releases: [release('09.000.000')], patches: [patch('09.000.000')]}));
+  const prospero = titleAdapter('official', () => ({patches: [{...patch('01.056.000'), date: '2026-11-03'}, patch('01.055.000'), patch('v1.055'), {version: 'Latest'}]}), {kind: 'official'});
+  const catalog = catalogAdapter('cat-official', () => ({etag: null, byTitle: {PPSA00001: [patch('01.057.000'), {...patch('01.056.000'), date: '2026-11-04'}, {...patch('01.055.000'), date: '2026-10-01'}]}}));
+  catalog.kind = 'official';
+  const off = titleAdapter('official-off', () => ({patches: [patch('07.000.000')]}), {kind: 'official'});
+  const state = {...emptyState(), titles: {PPSA00001: {prospero: official(['01.050.000'], {checkedAt: T0 - 2 * HOUR})}}};
+  const env = setup({
+    sources: [source('crazy', 'notes'), source('prospero', 'official'), source('blackbox', 'cat-official'), source('overdrive', 'store'), source('sony', 'official-off', {enabled: false})],
+    titles: [title('PPSA00001')],
+    adapters: byType(crazy, store, prospero, catalog, off),
+    state,
+  });
+
+  await env.refresher.start();
+  assert.equal(crazy.calls.length, 1);
+  // This run's official answers, of every enabled official source, with the first date stated for
+  // a version; a store's versions are not official.
+  assert.deepEqual(crazy.calls[0].hint, {official: [
+    {version: '01.056.000', date: '2026-11-03'}, {version: '01.055.000', date: '2026-10-01'}, {version: 'v1.055', date: null}, {version: '01.057.000', date: null},
+  ]});
+  assert.equal(store.calls[0].hint, undefined, 'other title sources get no hint');
+});
+
 test('run: a failed notes check keeps the old notes; an answer without a notes list is a failure', async () => {
   const clock = createFakeClock(T0);
   const answers = [() => ({notes: [note('1.055')]}), () => Promise.reject(new SourceFormatError('unexpected page')), () => ({notes: 'none'}), () => ({notes: []})];
@@ -611,7 +636,7 @@ test('run: a failed notes check keeps the old notes; an answer without a notes l
   assert.equal(env.state().titles.PPSA00001.prospero.patches.length, 1); // the official entry is left alone
 });
 
-test('run: a notes source runs last, backs off on "status 429" and skips a dead host like any other source', async () => {
+test('run: a notes source backs off on "status 429" and skips a dead host like any other source', async () => {
   const ids = titleIds(4);
   const order = [];
   const store = titleAdapter('store', (src, http, installed) => {
@@ -633,7 +658,9 @@ test('run: a notes source runs last, backs off on "status 429" and skips a dead 
 
   let env = make();
   assert.deepEqual(await env.refresher.start(), {done: 5, failedSources: ['crazy'], slowed: [], retried: 0, serial: false});
-  assert.deepEqual(order, [...ids.map(id => `store ${id}`), `notes ${ids[0]}`]);
+  // the official source has nothing to ask, so the notes do not wait for the store
+  assert.deepEqual(order.filter(step => step.startsWith('store')), ids.map(id => `store ${id}`));
+  assert.deepEqual(order.filter(step => step.startsWith('notes')), [`notes ${ids[0]}`]);
   assert.deepEqual(env.state().sources.crazy, {lastOk: 0, lastTry: T0, etag: null, error: 'status 429', gaveUp: true});
   assert.deepEqual(env.state().titles[ids[0]].crazy, {checkedAt: T0, okAt: 0, error: 'status 429'});
   assert.deepEqual(env.progress[env.progress.length - 1], [5, 5]);
@@ -1536,32 +1563,79 @@ test('back-off: a catalog source is slowed down and asked once more too', async 
   assert.deepEqual(env.progress, [[1, 1]]);
 });
 
-test('lanes: a source that needs a newer official patch is asked when every other source is through', async () => {
+test('lanes: a source that needs a newer official patch is asked when the official sources are through; it does not wait for the stores', async () => {
   const ids = titleIds(3);
   const store = gatedAdapter('store');
+  const prospero = gatedAdapter('official', {kind: 'official'});
   const crazy = gatedAdapter('notes', {kind: 'notes', needsOfficialNewer: true});
-  const state = {...emptyState(), titles: Object.fromEntries(ids.map(id => [id, {prospero: official(['01.055.000'], {checkedAt: T0})}]))};
+  const state = {...emptyState(), titles: Object.fromEntries(ids.map(id => [id, {prospero: official(['01.055.000'], {checkedAt: T0 - 2 * HOUR})}]))};
   const env = setup({
-    sources: [source('crazy', 'notes'), source('overdrive', 'store'), source('prospero', 'official', {intervalMinutes: 100000})],
+    sources: [source('crazy', 'notes'), source('overdrive', 'store'), source('prospero', 'official')],
     titles: ids.map(id => title(id)),
-    adapters: byType(crazy, store, titleAdapter('official', () => ({patches: []}), {kind: 'official'})),
+    adapters: byType(crazy, store, prospero),
     state,
   });
   let result = null;
   env.refresher.start().then(value => { result = value; });
   await env.clock.advance(0);
   for (const id of ids) {
-    assert.deepEqual(crazy.waiting(), []); // a store job is still out
-    store.answer(id);
+    assert.deepEqual(crazy.waiting(), []); // an official job is still out
+    prospero.answer(id, {patches: [patch('01.055.000')]});
     await env.clock.advance(0);
   }
+  // the official source is through: the notes start, though the store has not answered once
+  assert.deepEqual(store.waiting(), [ids[0]]);
   assert.deepEqual(crazy.waiting(), [ids[0]]);
   for (const id of ids) {
     crazy.answer(id, {notes: []});
     await env.clock.advance(0);
   }
-  assert.deepEqual(result, {done: 6, failedSources: [], slowed: [], retried: 0, serial: false});
+  assert.equal(result, null, 'the store is still out');
+  for (const id of ids) {
+    store.answer(id);
+    await env.clock.advance(0);
+  }
+  assert.deepEqual(result, {done: 9, failedSources: [], slowed: [], retried: 0, serial: false});
   assert.equal(crazy.peak, 2);
+});
+
+test('lanes: without a job for an official source the notes start with everybody else; an official source given up lets them go', async () => {
+  const ids = titleIds(2);
+  const store = gatedAdapter('store');
+  const crazy = gatedAdapter('notes', {kind: 'notes', needsOfficialNewer: true});
+  const cached = Object.fromEntries(ids.map(id => [id, {prospero: official(['01.055.000'], {checkedAt: T0})}]));
+  const quiet = setup({
+    sources: [source('crazy', 'notes'), source('overdrive', 'store'), source('prospero', 'official')],
+    titles: ids.map(id => title(id)),
+    adapters: byType(crazy, store, titleAdapter('official', () => ({patches: []}), {kind: 'official'})),
+    state: {...emptyState(), titles: cached},
+  });
+  quiet.refresher.start();
+  await quiet.clock.advance(0);
+  assert.deepEqual([store.waiting(), crazy.waiting()], [[ids[0]], [ids[0]]]);
+
+  const notes = gatedAdapter('notes', {kind: 'notes', needsOfficialNewer: true});
+  const prospero = gatedAdapter('official', {kind: 'official'});
+  const old = Object.fromEntries(ids.map(id => [id, {prospero: official(['01.055.000'], {checkedAt: T0 - 2 * HOUR})}]));
+  const env = setup({
+    sources: [source('crazy', 'notes'), source('prospero', 'official')],
+    titles: ids.map(id => title(id)),
+    adapters: byType(notes, prospero),
+    state: {...emptyState(), titles: old},
+  });
+  let result = null;
+  env.refresher.start().then(value => { result = value; });
+  await env.clock.advance(0);
+  assert.deepEqual(notes.waiting(), []);
+  prospero.fail(ids[0], new HttpError('timeout', 'gave up')); // the official source is given up: its lane is through
+  await env.clock.advance(0);
+  assert.deepEqual(notes.waiting(), [ids[0]]);
+  for (const id of ids) {
+    notes.answer(id, {notes: []});
+    await env.clock.advance(0);
+  }
+  assert.deepEqual(result.failedSources, ['prospero']);
+  assert.equal(result.done, 3);
 });
 
 test('back-off: the host that said "slow down" is the one slowed, also when it is not the host of the source URL', async () => {
@@ -2085,4 +2159,113 @@ test('onProgress is optional', async () => {
 
   assert.deepEqual(await refresher.start(), {done: 1, failedSources: [], slowed: [], retried: 0, serial: false});
   assert.deepEqual(current.titles.PPSA00001.overdrive, {checkedAt: T0, okAt: T0, releases: []});
+});
+
+// ---------------------------------------------------------------- review regressions: crawl lanes, switching off
+
+test('crawl: an adapter whose createCrawl throws fails the source for the run; no title is asked and what is stored stays', async () => {
+  // Before, the titles were asked without a hint and their stored results and paths were wiped.
+  const crawler = titleAdapter('crawler', () => ({releases: []}));
+  crawler.createCrawl = () => {
+    throw new SourceFormatError('source address must be https and a host name, nothing more');
+  };
+  const other = titleAdapter('other', () => ({releases: []}));
+  const stored = {checkedAt: T0 - 2 * HOUR, okAt: T0 - 2 * HOUR, releases: [release('01.002.000')], path: '/kept/'};
+  const state = {...emptyState(), sources: {site: health({seen: {ps5: [1, 2, 3]}})}, titles: {PPSA00001: {site: stored}}};
+  const env = setup({
+    sources: [source('site', 'crawler'), source('plain', 'other')],
+    titles: [title('PPSA00001'), title('PPSA00002')],
+    adapters: byType(crawler, other),
+    state,
+  });
+  const result = await env.refresher.start();
+  assert.equal(crawler.calls.length, 0);
+  assert.deepEqual(result, {done: 2, failedSources: ['site'], slowed: [], retried: 0, serial: false});
+  assert.deepEqual(env.progress[env.progress.length - 1], [2, 2]);
+  assert.deepEqual(env.state().titles.PPSA00001.site, stored);
+  assert.equal('site' in env.state().titles.PPSA00002, false);
+  assert.deepEqual(env.state().sources.site, {lastOk: T0 - 2 * HOUR, lastTry: T0, etag: null, error: 'source address must be https and a host name, nothing more', gaveUp: true, seen: {ps5: [1, 2, 3]}});
+  assert.deepEqual(env.onDisk().sources.site, env.state().sources.site);
+});
+
+test('crawl: a failure about one page does not count towards giving the source up, and leaves the count of the others alone', async () => {
+  const ids = titleIds(6);
+  const onePage = () => Object.assign(new SourceFormatError('unexpected game page layout'), {onePage: true});
+  const crawler = titleAdapter('crawler', (src, http, installed) => {
+    if (installed.titleId === ids[5]) return {releases: [release('01.001.000')]};
+    throw installed.titleId === ids[4] ? new SourceFormatError('status 500') : onePage();
+  });
+  const env = setup({sources: [source('site', 'crawler')], titles: ids.map(id => title(id)), adapters: byType(crawler)});
+  const result = await env.refresher.start();
+  assert.equal(crawler.calls.length, 6, 'four such pages and one real failure in a row: every title was asked');
+  assert.deepEqual(result, {done: 6, failedSources: ['site'], slowed: [], retried: 0, serial: false});
+  assert.equal(env.state().sources.site.gaveUp, false);
+  assert.deepEqual(env.state().titles[ids[0]].site, {checkedAt: T0, okAt: 0, error: 'unexpected game page layout'});
+  assert.deepEqual(env.state().titles[ids[5]].site.releases, [release('01.001.000')]);
+
+  // three real failures in a row still give up, with such pages in between or not
+  const real = titleAdapter('crawler', (src, http, installed) => {
+    throw [ids[1], ids[3]].indexOf(installed.titleId) >= 0 ? onePage() : new SourceFormatError('status 500');
+  });
+  const second = setup({sources: [source('site', 'crawler')], titles: ids.map(id => title(id)), adapters: byType(real)});
+  await second.refresher.start();
+  assert.equal(real.calls.length, 5, 'ids 0, 2 and 4 failed for real: given up after the fifth title');
+  assert.equal(second.state().sources.site.gaveUp, true);
+  assert.equal(second.state().sources.site.error, 'status 500');
+});
+
+test('run: a source switched off while the run is under way gets no further job; its lane ends quietly and the others go on', async () => {
+  const ids = titleIds(5);
+  const a = gatedAdapter('a');
+  const b = gatedAdapter('b');
+  const sources = [source('one', 'a'), source('two', 'b')];
+  const env = setup({sources, titles: ids.map(id => title(id)), adapters: byType(a, b)});
+  let result = null;
+  env.refresher.start().then(value => { result = value; });
+  await env.clock.advance(0);
+  a.answer(ids[0]);
+  b.answer(ids[0]);
+  await env.clock.advance(0);
+  assert.deepEqual(a.waiting(), [ids[1], ids[2]]);
+
+  sources[0] = {...sources[0], enabled: false}; // switched off on the Sources screen
+  a.answer(ids[1]);
+  await env.clock.advance(0);
+  assert.deepEqual(a.waiting(), [ids[2]], 'what was under way ends; nothing new is started');
+  a.answer(ids[2]);
+  await env.clock.advance(0);
+  assert.deepEqual(a.waiting(), []);
+  while (b.waiting().length > 0) {
+    b.answer(b.waiting()[0]);
+    await env.clock.advance(0);
+  }
+  assert.deepEqual(result, {done: 8, failedSources: [], slowed: [], retried: 0, serial: false});
+  assert.deepEqual(env.progress[env.progress.length - 1], [8, 8]);
+  assert.equal(env.state().sources.one.error, null);
+  assert.equal(env.state().sources.one.gaveUp, false);
+  assert.deepEqual(Object.keys(env.state().titles).filter(id => 'one' in env.state().titles[id]), ids.slice(0, 3));
+});
+
+test('run: a job that was to be asked once more is not, when its source was switched off meanwhile; a source deleted from the list counts as off', async () => {
+  const ids = titleIds(3);
+  for (const change of [list => { list[0] = {...list[0], enabled: false}; }, list => { list.shift(); }]) {
+    const a = gatedAdapter('a');
+    const b = gatedAdapter('b');
+    const sources = [source('one', 'a'), source('two', 'b')];
+    const env = setup({sources, titles: ids.map(id => title(id)), adapters: byType(a, b), http: fakeHttp()});
+    let result = null;
+    env.refresher.start().then(value => { result = value; });
+    await env.clock.advance(0);
+    change(sources);
+    a.fail(ids[0], new SourceFormatError('status 429')); // "slow down": would be asked again
+    await env.clock.advance(0);
+    assert.deepEqual(a.waiting(), []);
+    while (b.waiting().length > 0) {
+      b.answer(b.waiting()[0]);
+      await env.clock.advance(0);
+    }
+    assert.deepEqual({done: result.done, failedSources: result.failedSources}, {done: 3, failedSources: []});
+    assert.deepEqual(env.progress[env.progress.length - 1], [3, 3]);
+    assert.equal('one' in env.state().sources, false);
+  }
 });

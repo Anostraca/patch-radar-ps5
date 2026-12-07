@@ -7,7 +7,7 @@ import {Sound} from '@ps5-react/core';
 import menuLoop from '../../assets/music/patch-radar-menu.loop.wav';
 import {createMusicPlayer} from './music-player.js';
 
-const player = createMusicPlayer({sound: Sound, clip: menuLoop, volume: 0.45});
+const player = createMusicPlayer({sound: Sound, clip: menuLoop, volume: 0.25});
 
 /** Starts the music (once the first screen is shown); no-op while music is off. @returns {boolean} */
 export const startMusic = () => player.start();

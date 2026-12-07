@@ -74,11 +74,14 @@ The complete corresponding source of a Patch Radar build is:
 2. PS5 React at commit `7ebb91f44707f7d5e5728bdc7e5bb0f177021e3b`, with the dependencies and
    revisions pinned in its `dependencies.lock.json` (`scripts/setup-toolchain.sh` names the
    mirror used for the two that are no longer at their original address);
-3. the five local framework patches that `scripts/setup-toolchain.sh` applies:
+3. the six local framework patches that `scripts/setup-toolchain.sh` applies:
    - data root: the framework's cache and log go to `/data/patch-radar`;
    - firmware detection: the console's own firmware version is reported;
    - request pool: four request services instead of one;
    - request pool stats: a short summary of what the pool did, in the log;
-   - sound loop: looping playback of one clip, used for the menu music.
+   - sound loop: looping playback of one clip, used for the menu music;
+   - utc offset (v2): the console's local time offset from UTC, for the header clock, read
+     through a direct import of `sceKernelConvertUtcToLocaltime` with the C library's local
+     time as a second witness.
 
 Running `scripts/setup-toolchain.sh` and `scripts/build.sh` reproduces the build from these.

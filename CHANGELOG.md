@@ -6,18 +6,38 @@ First public release.
 
 - Reads installed PS5 and PS4 games and their versions from local files on the console.
 - Shows per game the installed version, the newest version named by community version lists
-  (with format and region), and the newest official version with date, size and required
-  firmware.
+  (with format, region and, where given, size), and the newest official version with date,
+  size and required firmware.
 - Warns when a newer official version needs a newer firmware than the console has.
 - Short official change-log preview for PS4 games; optional unofficial patch-notes preview for
   PS5 games, shown only when it matches a newer official version.
+- Second unofficial patch-notes source, `notes-mp1st`, off by default because it sends game
+  names to one more site: PS5 and PS4 games, looked up by name, one request per game with a
+  newer official version.
+- A note is attached to the version number in its post title that equals an official version,
+  and only when the post date is close to that version's date.
 - Filters: All, Updates, Needs FW, Up to date, Unknown, Hidden. Hide or show a game with L2.
+- Format filter, a row of choices under the status tabs, stepped with the d-pad's Left and
+  Right: `ANY`, or only games with a newer version listed in one format (PKG, EXFAT, FFPFSC, ...).
+- `CHANGELOG` block per game: the notes of the newer official versions as short lines, newest
+  version first, each under a small line with its version, date and source.
 - Sources screen with each source's state, last success and last error; Cross switches a
-  source on or off (also editable in `sources.json`).
+  source on or off (also editable in `sources.json`). The list scrolls when it has more than
+  ten sources.
+- Optional `superpsx` source, off by default: walks the site's public listing pages one request
+  at a time, confirms a match by the title ID on the game's page, keeps version, region and
+  size, and stores the path of each matched game's listing page; checked once a day. Each run
+  keeps a small tally of game pages that stated no version (counts, field names, value shapes).
 - Original menu music, switched on or off on the Sources screen.
-- Console art: home-screen tile and backgrounds.
-- Screen drawn from a local cache; background refresh on start and every hour while open, or
-  on request for all games or one game.
+- Controller button pictures in the hints, a progress bar while refreshing, local date and time
+  under the firmware, and a question before the app exits.
+- The header clock takes the time zone from the console's own UTC-to-local conversion, with the
+  C library's local time as a second witness.
+- Console art: home-screen tile (also as `icon0.dds`, the form retail titles ship for system UI such as the control center) and
+  backgrounds.
+- Screen drawn from a local cache; background refresh on start and whenever a source is due
+  while open, or on request for all games or one game. A refresh reads the installed games
+  again first, so games installed, updated or removed while the app is open are picked up.
 - Several requests at once, per-host limits, time limits, and back-off for sources that fail
   or ask to slow down; failing sources keep their older results, marked stale.
 - Versions that community lists write in short form (for example `1.004`) are matched against known

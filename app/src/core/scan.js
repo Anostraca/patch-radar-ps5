@@ -95,31 +95,113 @@ function ps4Title(titleId, sfo, appDb, errors, debug) {
   };
 }
 
-// → {titles: InstalledTitle[] sorted by title ID, errors: string[],
-//    debug: {ps4: [{titleId, method: 'sfo-parse' | 'sfo-scan' | 'appdb' | 'none',
-//                   sfoLength: number | null, tokens: string[], strings: string[]}]}}
-// debug says how each PS4 version was found, for the debug file. Never throws.
-export function scanInstalled(fs, {ownTitleId, ps4AppDb = true} = {}) {
-  const errors = [];
+const isPs4 = titleId => titleId.startsWith('CUSA');
+
+// The scan of these title IDs, one file per step: a title's own file each, then app.db (large:
+// read once, and only when some param.sfo gave no version) in a step of its own.
+function scanOf(fs, titleIds, {ps4AppDb = true} = {}) {
+  const read = new Map(); // titleId → {sfo} for a PS4 title, {title, errors} for a PS5 title
+  let next = 0;
+  let result = null;
+  const needAppDb = () => ps4AppDb && titleIds.some(titleId => isPs4(titleId) && !(read.get(titleId).sfo.info && read.get(titleId).sfo.info.version));
+  const finish = appDb => {
+    const errors = [];
+    const failed = [];
+    const ps4Debug = [];
+    const titles = titleIds.map(titleId => {
+      const own = read.get(titleId);
+      const before = errors.length;
+      if (own.sfo) {
+        const title = ps4Title(titleId, own.sfo, appDb, errors, ps4Debug);
+        if (errors.length > before) failed.push(titleId);
+        return title;
+      }
+      errors.push(...own.errors);
+      if (own.errors.length > 0) failed.push(titleId);
+      return own.title;
+    });
+    result = {titles, errors, debug: {ps4: ps4Debug}, failed};
+    return true;
+  };
+  return {
+    total: titleIds.length,
+    get done() {
+      return next;
+    },
+    step() {
+      if (result) return true;
+      if (next < titleIds.length) {
+        const titleId = titleIds[next++];
+        if (isPs4(titleId)) {
+          read.set(titleId, {sfo: readPs4Sfo(fs, titleId)});
+        } else {
+          const errors = [];
+          read.set(titleId, {title: ps5Title(fs, titleId, errors), errors});
+        }
+        if (next < titleIds.length || needAppDb()) return false;
+        return finish({info: {}, error: null});
+      }
+      return finish(needAppDb() ? readPs4AppDb(fs, titleIds.filter(isPs4)) : {info: {}, error: null});
+    },
+    result: () => result,
+  };
+}
+
+/**
+ * The scan of the installed titles in steps, for a caller that must not hold the thread for the
+ * whole of it: {total, done, step, result}. `total` titles are installed; `step()` reads one file
+ * and returns whether the scan is finished; `done` titles are read so far; `result()` is then what
+ * scanInstalled returns plus `failed`, the IDs of the titles whose own files could not be read
+ * (their entry has no name and no version). The folder list is read here, at once. Never throws.
+ */
+export function createScan(fs, {ownTitleId, ps4AppDb = true} = {}) {
   let entries;
   try {
     entries = fs.readDir(APP_DIR);
   } catch (error) {
-    return {titles: [], errors: [messageOf(error)], debug: {ps4: []}};
+    const result = {titles: [], errors: [messageOf(error)], debug: {ps4: []}, failed: []};
+    return {total: 0, done: 0, step: () => true, result: () => result};
   }
   const titleIds = entries
     .map(entry => entry.name)
     .filter(name => TITLE_ID_RE.test(name) && name !== ownTitleId)
     .sort();
-  const ps4Ids = titleIds.filter(titleId => titleId.startsWith('CUSA'));
-  const sfos = new Map(ps4Ids.map(titleId => [titleId, readPs4Sfo(fs, titleId)]));
-  // app.db is large: read it once, and only when some param.sfo gave no version.
-  const needAppDb = ps4AppDb && ps4Ids.some(titleId => !(sfos.get(titleId).info && sfos.get(titleId).info.version));
-  const appDb = needAppDb ? readPs4AppDb(fs, ps4Ids) : {info: {}, error: null};
-  const ps4Debug = [];
+  return scanOf(fs, titleIds, {ps4AppDb});
+}
 
-  const titles = titleIds.map(titleId =>
-    sfos.has(titleId) ? ps4Title(titleId, sfos.get(titleId), appDb, errors, ps4Debug) : ps5Title(fs, titleId, errors),
-  );
-  return {titles, errors, debug: {ps4: ps4Debug}};
+// → {titles: InstalledTitle[] sorted by title ID, errors: string[],
+//    debug: {ps4: [{titleId, method: 'sfo-parse' | 'sfo-scan' | 'appdb' | 'none',
+//                   sfoLength: number | null, tokens: string[], strings: string[]}]}}
+// debug says how each PS4 version was found, for the debug file. Never throws.
+export function scanInstalled(fs, options) {
+  const scan = createScan(fs, options);
+  while (!scan.step()) {
+    // every file in one go
+  }
+  const {titles, errors, debug} = scan.result();
+  return {titles, errors, debug};
+}
+
+/**
+ * One installed title read again, as the scan reads it: {present, title, errors, debug, failed}.
+ * `present` is false when the title is no longer installed (`title` is then null and nothing of it
+ * is read) and null when the folder list could not be read, so that nothing is known. `failed`:
+ * the title's own files could not be read, or the folder list. Never throws.
+ */
+export function scanTitle(fs, titleId, {ps4AppDb = true} = {}) {
+  let entries;
+  try {
+    entries = fs.readDir(APP_DIR);
+  } catch (error) {
+    return {present: null, title: null, errors: [messageOf(error)], debug: {ps4: []}, failed: true};
+  }
+  if (typeof titleId !== 'string' || !TITLE_ID_RE.test(titleId) || !entries.some(entry => entry.name === titleId)) {
+    return {present: false, title: null, errors: [], debug: {ps4: []}, failed: false};
+  }
+  const scan = scanOf(fs, [titleId], {ps4AppDb});
+  while (!scan.step()) {
+    // its own file, then app.db when that is needed
+  }
+  const {titles, errors, debug, failed} = scan.result();
+  return {present: true, title: titles[0], errors, debug, failed: failed.length > 0};
 }

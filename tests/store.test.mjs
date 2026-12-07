@@ -42,13 +42,13 @@ const storeWith = files => {
 };
 const writes = fs => fs.calls.filter(call => call.op === 'writeFile');
 
-const DEFAULT_IDS = ['official-prospero', 'official-orbis', 'official-sony', 'blackbox', 'overdrive', 'dlpsgame', 'notes-updatecrazy'];
+const DEFAULT_IDS = ['official-prospero', 'official-orbis', 'official-sony', 'blackbox', 'overdrive', 'dlpsgame', 'superpsx', 'notes-updatecrazy', 'notes-mp1st'];
 // A config that says every default source has been offered: loadSources then adds nothing to the file.
 const OFFERED = JSON.stringify({firmware: null, hidden: [], sourceDefaults: DEFAULT_IDS});
 // A sources.json of an owner who has seen all defaults (what the tests about the file's entries need).
 const storeWithSources = text => storeWith({[SOURCES]: text, [CONFIG]: OFFERED});
 
-test('default sources: the five from the plan, the PS4 patch history and the patch-notes site', () => {
+test('default sources: the five from the plan, the PS4 patch history, the listing crawl (off) and the two patch-notes sites (the second off)', () => {
   assert.equal(DATA_DIR, '/data/patch-radar');
   assert.deepEqual(defaultSources(), [
     {id: 'official-prospero', type: 'prospero-history', enabled: true, url: 'https://prosperopatches.com', intervalMinutes: 60},
@@ -57,8 +57,12 @@ test('default sources: the five from the plan, the PS4 patch history and the pat
     {id: 'blackbox', type: 'blackbox-v2', enabled: true, url: 'https://raw.githubusercontent.com/D3ATHLY/blackbox/HEAD/catalog/catalogue-v2.json', intervalMinutes: 60},
     {id: 'overdrive', type: 'overdrive-release', enabled: true, url: 'https://raw.githubusercontent.com/MyLuxy/overdrive/HEAD/app/data/releases/{titleId}.json', intervalMinutes: 60},
     {id: 'dlpsgame', type: 'wordpress-search', enabled: true, url: 'https://dlpsgame.com/wp-json/wp/v2/posts?search={titleId}&per_page=5&_fields=id,title,modified,content', intervalMinutes: 60},
+    {id: 'superpsx', type: 'listing-crawl', enabled: false, url: 'https://www.superpsx.com', intervalMinutes: 1440},
     {id: 'notes-updatecrazy', type: 'updatecrazy-notes', enabled: true, url: 'https://updatecrazy.com/wp-json/wp/v2/posts?search={query}&per_page=12&orderby=date&_fields=date,title,excerpt', intervalMinutes: 1440},
+    {id: 'notes-mp1st', type: 'mp1st-notes', enabled: false, url: 'https://mp1st.com/wp-json/wp/v2/posts?search={query}&categories=52&orderby=relevance&per_page=20&_fields=date,title,excerpt', intervalMinutes: 1440},
   ]);
+  // The crawl source has a base address only: no search, no REST route, nothing robots.txt closes.
+  assert.equal(/wp-json|[?&]s=|search|rest_route/.test(defaultSources().find(entry => entry.id === 'superpsx').url), false);
   assert.deepEqual(defaultSources().map(entry => entry.id), DEFAULT_IDS);
   defaultSources()[0].enabled = false;
   assert.equal(defaultSources()[0].enabled, true, 'each call returns a fresh list');
@@ -260,7 +264,7 @@ test('sources.json: a non-finite interval is dropped, an interval below 5 is rai
 });
 
 test('sources.json: every known adapter type is accepted', () => {
-  const types = ['prospero-history', 'orbis-history', 'sony-version-xml', 'blackbox-v2', 'fpkgi-json', 'overdrive-release', 'wordpress-search', 'updatecrazy-notes'];
+  const types = ['prospero-history', 'orbis-history', 'sony-version-xml', 'blackbox-v2', 'fpkgi-json', 'overdrive-release', 'wordpress-search', 'updatecrazy-notes', 'listing-crawl', 'mp1st-notes'];
   const {store} = storeWithSources(JSON.stringify(types.map(type => source({id: type, type}))));
   assert.deepEqual(store.loadSources().map(entry => entry.type), types);
 });
@@ -406,7 +410,7 @@ const byId = id => defaultSources().find(entry => entry.id === id);
 
 test('migration: a file of an older build gets the defaults it never had, appended once', () => {
   const {fs, store} = storeWith({[SOURCES]: JSON.stringify(oldFile()), [CONFIG]: '{"firmware":"10.01","hidden":["PPSA21704"]}'});
-  const merged = [...oldFile(), byId('official-orbis'), byId('notes-updatecrazy')];
+  const merged = [...oldFile(), byId('official-orbis'), byId('superpsx'), byId('notes-updatecrazy'), byId('notes-mp1st')];
 
   assert.deepEqual(store.loadSources(), merged);
   assert.deepEqual(JSON.parse(fs.readFile(SOURCES)), merged, 'the owner\'s entries are kept as they were, the new ones follow');
@@ -429,24 +433,26 @@ test('migration: a default the owner deleted after it was offered never comes ba
   fs.writeFile(SOURCES, JSON.stringify(trimmed));
   const before = writes(fs).length;
 
-  assert.deepEqual(createStore(fs).loadSources().map(entry => entry.id), ['official-prospero', 'official-sony', 'overdrive', 'dlpsgame', 'official-orbis']);
+  assert.deepEqual(createStore(fs).loadSources().map(entry => entry.id), ['official-prospero', 'official-sony', 'overdrive', 'dlpsgame', 'official-orbis', 'superpsx', 'notes-mp1st']);
   assert.equal(fs.readFile(SOURCES), JSON.stringify(trimmed));
   assert.equal(writes(fs).length, before);
   // Also after the UI saved its config in between.
   assert.equal(store.saveConfig({firmware: '10.01', hidden: []}), true);
-  assert.deepEqual(createStore(fs).loadSources().map(entry => entry.id), ['official-prospero', 'official-sony', 'overdrive', 'dlpsgame', 'official-orbis']);
+  assert.deepEqual(createStore(fs).loadSources().map(entry => entry.id), ['official-prospero', 'official-sony', 'overdrive', 'dlpsgame', 'official-orbis', 'superpsx', 'notes-mp1st']);
 });
 
 test('migration: with a list in the config, only defaults in neither the file nor the list are added', () => {
-  // Offered before: everything but the patch-notes site. The owner removed overdrive and kept the rest.
-  const offered = DEFAULT_IDS.filter(id => id !== 'notes-updatecrazy');
-  const file = defaultSources().filter(entry => entry.id !== 'notes-updatecrazy' && entry.id !== 'overdrive');
+  // Offered before: everything but the patch-notes sites. The owner removed overdrive and kept the rest.
+  const notesSites = ['notes-updatecrazy', 'notes-mp1st'];
+  const offered = DEFAULT_IDS.filter(id => !notesSites.includes(id));
+  const file = defaultSources().filter(entry => !notesSites.includes(entry.id) && entry.id !== 'overdrive');
   const {fs, store} = storeWith({[SOURCES]: JSON.stringify(file), [CONFIG]: JSON.stringify({firmware: null, hidden: [], sourceDefaults: offered})});
+  const merged = [...file, byId('notes-updatecrazy'), byId('notes-mp1st')];
 
-  assert.deepEqual(store.loadSources(), [...file, byId('notes-updatecrazy')]);
-  assert.deepEqual(JSON.parse(fs.readFile(SOURCES)), [...file, byId('notes-updatecrazy')]);
+  assert.deepEqual(store.loadSources(), merged);
+  assert.deepEqual(JSON.parse(fs.readFile(SOURCES)), merged);
   assert.deepEqual(JSON.parse(fs.readFile(CONFIG)).sourceDefaults, DEFAULT_IDS);
-  assert.deepEqual(createStore(fs).loadSources(), [...file, byId('notes-updatecrazy')]);
+  assert.deepEqual(createStore(fs).loadSources(), merged);
   assert.equal(writes(fs).length, 2);
 });
 
@@ -467,9 +473,56 @@ test('migration: the file is appended to, not cleaned; an entry of the owner wit
   const {fs, store} = storeWith({[SOURCES]: JSON.stringify(file)});
 
   const loaded = store.loadSources();
-  assert.deepEqual(loaded.map(entry => entry.id), ['mine', 'notes-updatecrazy', 'official-prospero', 'official-sony', 'blackbox', 'overdrive', 'dlpsgame', 'official-orbis']);
+  assert.deepEqual(loaded.map(entry => entry.id), ['mine', 'notes-updatecrazy', 'official-prospero', 'official-sony', 'blackbox', 'overdrive', 'dlpsgame', 'superpsx', 'notes-mp1st', 'official-orbis']);
   assert.deepEqual(loaded[1], {id: 'notes-updatecrazy', type: 'updatecrazy-notes', enabled: false, url: 'https://notes.example.invalid/?s={query}', intervalMinutes: 30});
   assert.deepEqual(JSON.parse(fs.readFile(SOURCES)), [...file, byId('official-orbis')]);
+});
+
+test('migration: an install that predates the listing crawl gets it once, switched off; deleted, it stays away', () => {
+  const before = defaultSources().filter(entry => entry.id !== 'superpsx').map(entry => (entry.id === 'blackbox' ? {...entry, enabled: false} : entry));
+  const offered = DEFAULT_IDS.filter(id => id !== 'superpsx');
+  const {fs, store} = storeWith({[SOURCES]: JSON.stringify(before), [CONFIG]: JSON.stringify({firmware: '10.01', hidden: [], sourceDefaults: offered})});
+  const crawl = {id: 'superpsx', type: 'listing-crawl', enabled: false, url: 'https://www.superpsx.com', intervalMinutes: 1440};
+
+  assert.deepEqual(store.loadSources(), [...before, crawl]);
+  assert.deepEqual(JSON.parse(fs.readFile(SOURCES)), [...before, crawl], 'appended after the owner\'s entries, which stay as they were');
+  assert.deepEqual(JSON.parse(fs.readFile(CONFIG)).sourceDefaults, [...offered, 'superpsx']);
+  assert.equal(writes(fs).length, 2);
+  // every later start: nothing more
+  assert.deepEqual(createStore(fs).loadSources(), [...before, crawl]);
+  assert.equal(writes(fs).length, 2);
+
+  // the owner switches it on: that is kept, and nothing is added again
+  assert.equal(store.saveSources([...before, {...crawl, enabled: true}]), true);
+  assert.equal(createStore(fs).loadSources().find(entry => entry.id === 'superpsx').enabled, true);
+  // the owner deletes it: it never comes back
+  fs.writeFile(SOURCES, JSON.stringify(before));
+  assert.deepEqual(createStore(fs).loadSources(), before);
+  assert.deepEqual(createStore(fs).loadSources(), before);
+});
+
+test('migration: an install that predates the second patch-notes site gets it once, switched off; deleted, it stays away', () => {
+  // Everything up to the first notes site was offered; the owner switched that one off.
+  const before = defaultSources().filter(entry => entry.id !== 'notes-mp1st').map(entry => (entry.id === 'notes-updatecrazy' ? {...entry, enabled: false} : entry));
+  const offered = DEFAULT_IDS.filter(id => id !== 'notes-mp1st');
+  const {fs, store} = storeWith({[SOURCES]: JSON.stringify(before), [CONFIG]: JSON.stringify({firmware: '10.01', hidden: [], sourceDefaults: offered})});
+  const mp1st = {id: 'notes-mp1st', type: 'mp1st-notes', enabled: false, url: 'https://mp1st.com/wp-json/wp/v2/posts?search={query}&categories=52&orderby=relevance&per_page=20&_fields=date,title,excerpt', intervalMinutes: 1440};
+
+  assert.deepEqual(store.loadSources(), [...before, mp1st]);
+  assert.deepEqual(JSON.parse(fs.readFile(SOURCES)), [...before, mp1st], 'appended after the owner\'s entries, which stay as they were');
+  assert.deepEqual(JSON.parse(fs.readFile(CONFIG)).sourceDefaults, DEFAULT_IDS);
+  assert.equal(writes(fs).length, 2);
+  // every later start: nothing more
+  assert.deepEqual(createStore(fs).loadSources(), [...before, mp1st]);
+  assert.equal(writes(fs).length, 2);
+
+  // the owner switches it on: that is kept, and nothing is added again
+  assert.equal(store.saveSources([...before, {...mp1st, enabled: true}]), true);
+  assert.equal(createStore(fs).loadSources().find(entry => entry.id === 'notes-mp1st').enabled, true);
+  // the owner deletes it: it never comes back
+  fs.writeFile(SOURCES, JSON.stringify(before));
+  assert.deepEqual(createStore(fs).loadSources(), before);
+  assert.deepEqual(createStore(fs).loadSources(), before);
 });
 
 test('migration: an empty or wholly custom list without a record gets every default once', () => {
@@ -485,14 +538,14 @@ test('migration: an empty or wholly custom list without a record gets every defa
 test('migration: a sourceDefaults that is not a list counts as no record', () => {
   for (const odd of ['"all"', '{"0":"blackbox"}', 'null', '7']) {
     const {fs, store} = storeWith({[SOURCES]: JSON.stringify(oldFile()), [CONFIG]: `{"firmware":"10.01","sourceDefaults":${odd}}`});
-    assert.deepEqual(store.loadSources().map(entry => entry.id), [...oldFile().map(entry => entry.id), 'official-orbis', 'notes-updatecrazy'], odd);
+    assert.deepEqual(store.loadSources().map(entry => entry.id), [...oldFile().map(entry => entry.id), 'official-orbis', 'superpsx', 'notes-updatecrazy', 'notes-mp1st'], odd);
     assert.deepEqual(JSON.parse(fs.readFile(CONFIG)), {firmware: '10.01', hidden: [], music: true, sourceDefaults: DEFAULT_IDS}, odd);
   }
 });
 
 test('migration: when sources.json cannot be saved the merged list is still returned, and the next start tries again', () => {
   const {fs, store} = storeWith({[SOURCES]: JSON.stringify(oldFile())});
-  const merged = [...oldFile(), byId('official-orbis'), byId('notes-updatecrazy')];
+  const merged = [...oldFile(), byId('official-orbis'), byId('superpsx'), byId('notes-updatecrazy'), byId('notes-mp1st')];
   for (const [op, path] of [['writeFile', `${SOURCES}.tmp`], ['rename', SOURCES], ['mkdir', DIR]]) {
     fs.failOn(op, path, 'No space left on device');
     let loaded;
@@ -509,7 +562,7 @@ test('migration: when sources.json cannot be saved the merged list is still retu
 
 test('migration: when config.json cannot be saved the sources are saved, and nothing is doubled later', () => {
   const {fs, store} = storeWith({[SOURCES]: JSON.stringify(oldFile()), [CONFIG]: '{"firmware":"10.01"}'});
-  const merged = [...oldFile(), byId('official-orbis'), byId('notes-updatecrazy')];
+  const merged = [...oldFile(), byId('official-orbis'), byId('superpsx'), byId('notes-updatecrazy'), byId('notes-mp1st')];
   fs.failOn('writeFile', `${CONFIG}.tmp`, 'No space left on device');
   assert.deepEqual(store.loadSources(), merged);
   assert.deepEqual(JSON.parse(fs.readFile(SOURCES)), merged);
@@ -533,7 +586,7 @@ test('migration: a config that cannot be read means nothing is added this time',
 
 test('migration: a corrupt config counts as no record and is kept as .bad', () => {
   const {fs, store} = storeWith({[SOURCES]: JSON.stringify(oldFile()), [CONFIG]: '{"firmware":"10.'});
-  assert.deepEqual(store.loadSources().map(entry => entry.id), [...oldFile().map(entry => entry.id), 'official-orbis', 'notes-updatecrazy']);
+  assert.deepEqual(store.loadSources().map(entry => entry.id), [...oldFile().map(entry => entry.id), 'official-orbis', 'superpsx', 'notes-updatecrazy', 'notes-mp1st']);
   assert.equal(fs.readFile(`${CONFIG}.bad`), '{"firmware":"10.');
   assert.deepEqual(JSON.parse(fs.readFile(CONFIG)), {firmware: null, hidden: [], music: true, sourceDefaults: DEFAULT_IDS});
 });

@@ -16,7 +16,7 @@
 
 export const DATA_DIR = '/data/patch-radar';
 
-const KNOWN_TYPES = ['prospero-history', 'orbis-history', 'sony-version-xml', 'blackbox-v2', 'fpkgi-json', 'overdrive-release', 'wordpress-search', 'updatecrazy-notes'];
+const KNOWN_TYPES = ['prospero-history', 'orbis-history', 'sony-version-xml', 'blackbox-v2', 'fpkgi-json', 'overdrive-release', 'wordpress-search', 'updatecrazy-notes', 'listing-crawl', 'mp1st-notes'];
 const MIN_INTERVAL_MINUTES = 5;
 const BOM = 0xfeff;
 
@@ -30,7 +30,12 @@ export function defaultSources() {
     {id: 'blackbox', type: 'blackbox-v2', enabled: true, url: 'https://raw.githubusercontent.com/D3ATHLY/blackbox/HEAD/catalog/catalogue-v2.json', intervalMinutes: 60},
     {id: 'overdrive', type: 'overdrive-release', enabled: true, url: 'https://raw.githubusercontent.com/MyLuxy/overdrive/HEAD/app/data/releases/{titleId}.json', intervalMinutes: 60},
     {id: 'dlpsgame', type: 'wordpress-search', enabled: true, url: 'https://dlpsgame.com/wp-json/wp/v2/posts?search={titleId}&per_page=5&_fields=id,title,modified,content', intervalMinutes: 60},
+    // Off until the owner switches it on: its first run reads the site's listings page by page.
+    {id: 'superpsx', type: 'listing-crawl', enabled: false, url: 'https://www.superpsx.com', intervalMinutes: 1440},
     {id: 'notes-updatecrazy', type: 'updatecrazy-notes', enabled: true, url: 'https://updatecrazy.com/wp-json/wp/v2/posts?search={query}&per_page=12&orderby=date&_fields=date,title,excerpt', intervalMinutes: 1440},
+    // Off until the owner switches it on: it sends the names of the games to one more site.
+    // Category 52 is the site's "Title Updates and Patches".
+    {id: 'notes-mp1st', type: 'mp1st-notes', enabled: false, url: 'https://mp1st.com/wp-json/wp/v2/posts?search={query}&categories=52&orderby=relevance&per_page=20&_fields=date,title,excerpt', intervalMinutes: 1440},
   ];
 }
 

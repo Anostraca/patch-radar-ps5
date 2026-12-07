@@ -7,7 +7,8 @@ import {SourceFormatError} from '../app/src/core/formats.js';
 import {HttpError} from '../app/src/core/http.js';
 import {defaultSources} from '../app/src/core/store.js';
 import * as module from '../app/src/core/sources/updatecrazy.js';
-import {updatecrazy, parseUpdatecrazyPosts, searchName} from '../app/src/core/sources/updatecrazy.js';
+import {updatecrazy, parseUpdatecrazyPosts as parsePosts, searchName} from '../app/src/core/sources/updatecrazy.js';
+import {dayNumber} from '../app/src/core/sources/notes-common.js';
 
 // Invented posts in the shape of the site's answers (date, title and excerpt; long excerpts cut).
 const fixture = name => JSON.parse(readFileSync(new URL('./fixtures/' + name, import.meta.url), 'utf8'));
@@ -20,6 +21,24 @@ const cyberpunk = fixture('updatecrazy-cyberpunk.json');
 
 const KCD2 = 'Kingdom Come: Deliverance II';
 const NOTE_KEYS = ['version', 'date', 'text'];
+
+// Official versions as the official sources give them, with their days. A note is kept only for
+// one of the title's official versions (short forms such as '1.9' only when the dates confirm
+// them); these cover every version the tests below expect, so the tests of the other rules are
+// not about the version. The invented "Some Game" has every version out on its posts' default day.
+const dated = (date, ...versions) => versions.map(version => ({version, date}));
+const OFFICIAL_BY_NAME = {
+  [KCD2]: [...dated('2026-06-25', '01.056.000'), ...dated('2026-04-20', '01.055.000'), ...dated('2025-11-11', '01.050.000'), ...dated('2025-05-15', '01.030.000')],
+  'Kingdom Come: Deliverance': [...dated('2026-04-21', '01.003.000'), ...dated('2026-04-14', '01.002.000'), ...dated('2026-02-14', '01.001.000')],
+  'Cyberpunk 2077': [...dated('2026-10-27', '02.500.200'), ...dated('2026-10-22', '02.500.100', '02.500.000'), ...dated('2026-04-08', '02.310.100')],
+};
+const SOME_OFFICIAL = dated('2026-05-01',
+  ...Array.from({length: 13}, (_, minor) => '01.' + String(minor).padStart(3, '0') + '.000'), // 1.000 to 1.012
+  '01.020.000', '01.021.000', '01.022.000', '01.023.000', '01.030.000', '01.040.000', '01.055.000', '01.056.000',
+  '01.005.005', '01.002.005', '02.000.000', '02.500.200');
+const officialOf = name => OFFICIAL_BY_NAME[name] || SOME_OFFICIAL;
+const parseUpdatecrazyPosts = (posts, name, versions = {official: officialOf(name)}) => parsePosts(posts, name, versions);
+const hint = {official: OFFICIAL_BY_NAME[KCD2]};
 
 // Fake of the Task 5 client: records calls, answers with one fixed reply.
 function fakeHttp(reply) {
@@ -51,7 +70,7 @@ const source = defaultSources().find(entry => entry.type === 'updatecrazy-notes'
 const ps5Title = {titleId: 'PPSA21704', platform: 'ps5', name: KCD2, installedVersion: '01.052.000', versionFileUri: null};
 
 test('module exports exactly the agreed names', () => {
-  assert.deepEqual(Object.keys(module).sort(), ['parseUpdatecrazyPosts', 'searchName', 'updatecrazy']);
+  assert.deepEqual(Object.keys(module).sort(), ['parseUpdatecrazyPosts', 'plainWords', 'searchName', 'updatecrazy']);
 });
 
 test('adapter descriptor: notes for PS5 titles with a usable name, asked after the official sources', () => {
@@ -69,9 +88,8 @@ test('adapter descriptor: notes for PS5 titles with a usable name, asked after t
   }
 });
 
-test('default source: last of the defaults, asked once a day, never for the post link', () => {
-  const defaults = defaultSources();
-  assert.deepEqual(defaults[defaults.length - 1], {
+test('default source: on, asked once a day, never for the post link', () => {
+  assert.deepEqual(source, {
     id: 'notes-updatecrazy',
     type: 'updatecrazy-notes',
     enabled: true,
@@ -140,13 +158,13 @@ test('parseUpdatecrazyPosts: sample, English posts of this game only, newest ver
   const r = parseUpdatecrazyPosts(kcd2, KCD2);
   assert.deepEqual(r, [
     {
-      version: '1.056',
+      version: '01.056.000',
       date: '2026-06-25',
       text: 'The latest KCD2 patch 1.5.6 adds a travelling minstrel with a short side quest, a new controller layout option, '
         + 'fixes a stuck dialogue in a village tavern, ...',
     },
     {
-      version: '1.055',
+      version: '01.055.000',
       date: '2026-04-20',
       text: 'The latest KCD2 patch 1.5.5 hides a history book in several villages. '
         + 'Players can now read new pages at the crossroads inn, ...',
@@ -157,7 +175,7 @@ test('parseUpdatecrazyPosts: sample, English posts of this game only, newest ver
 
 test('parseUpdatecrazyPosts: the other game of the series gets its own posts, not the sequel\'s', () => {
   const r = parseUpdatecrazyPosts(kcd2, 'Kingdom Come: Deliverance');
-  assert.deepEqual(r.map(note => [note.version, note.date]), [['1.003', '2026-04-20'], ['1.002', '2026-04-14'], ['1.001', '2026-02-14']]);
+  assert.deepEqual(r.map(note => [note.version, note.date]), [['01.003.000', '2026-04-20'], ['01.002.000', '2026-04-14'], ['01.001.000', '2026-02-14']]);
   assert.equal(r[0].text, 'The latest update brings smoother menus and a few balance changes for the archery. In addition, KCD update 1.003 also '
     + 'includes crash fixes. KCD update 1.003.000 patch notes - April 21, 2026 Console Ch');
   assert.equal(r[0].text.length >= 195 && r[0].text.length <= 200, true, 'cut at the limit');
@@ -166,7 +184,7 @@ test('parseUpdatecrazyPosts: the other game of the series gets its own posts, no
 });
 
 test('parseUpdatecrazyPosts: French, Polish and Japanese posts are dropped', () => {
-  assert.deepEqual(parseUpdatecrazyPosts(kcd2Roman, KCD2).map(note => [note.version, note.date]), [['1.055', '2026-04-20'], ['1.030', '2025-05-15']]);
+  assert.deepEqual(parseUpdatecrazyPosts(kcd2Roman, KCD2).map(note => [note.version, note.date]), [['01.055.000', '2026-04-20'], ['01.030.000', '2025-05-15']]);
   // Every sample post that is not English, taken alone, gives nothing; every English one gives a note
   // (the English Cyberpunk posts are teasers without content: see the next test).
   const english = title => /^Kingdom Come Deliverance( 2)? (\(\w+\) )?(Update|Version) /.test(title);
@@ -225,13 +243,13 @@ test('parseUpdatecrazyPosts: the same text for two or more versions says nothing
     post({version: '1.010', excerpt: '<p>The update is now live and fixes the photo mode for all.</p>'}),
     post({version: '1.000', excerpt: same}),
   ], 'Some Game');
-  assert.deepEqual(r.map(note => note.version), ['1.030', '1.010']);
+  assert.deepEqual(r.map(note => note.version), ['01.030.000', '01.010.000']);
   // Two posts of one version with one text are one note, not a repeat.
   const twice = parseUpdatecrazyPosts([post({version: '1.040', excerpt: same}), post({version: '1.040.000', date: '2026-04-01T10:00:00', excerpt: same})], 'Some Game');
-  assert.deepEqual(twice.map(note => note.version), ['1.040']);
+  assert.deepEqual(twice.map(note => note.version), ['01.040.000']);
   // Repeats are dropped before the six newest are taken.
   const many = ['1.9', '1.8', '1.7', '1.6', '1.5', '1.4', '1.3', '1.2', '1.1'].map((version, i) => post(i < 4 ? {version, excerpt: same} : {version}));
-  assert.deepEqual(parseUpdatecrazyPosts(many, 'Some Game').map(note => note.version), ['1.5', '1.4', '1.3', '1.2', '1.1']);
+  assert.deepEqual(parseUpdatecrazyPosts(many, 'Some Game').map(note => note.version), ['01.005.000', '01.004.000', '01.003.000', '01.002.000', '01.001.000']);
 });
 
 test('parseUpdatecrazyPosts: nothing of the samples but version, date and plain text comes out', () => {
@@ -253,27 +271,111 @@ test('parseUpdatecrazyPosts: version from the post title', () => {
     const r = parseUpdatecrazyPosts([post({title})], 'Some Game');
     return r.length === 0 ? null : r[0].version;
   };
+  // The note is stored under the official version's own text, not the title's.
   for (const [title, version] of [
-    ['Some Game Update 1.055 Patch Notes', '1.055'],
-    ['Some Game (SG) Update 1.056 Patch Notes (v1.5.6)', '1.056'],
-    ['Some Game Patch 1.05 Details', '1.05'],
-    ['Some Game Version 1.003 Patch Notes Details', '1.003'],
-    ['Some Game update v1.07 is out', '1.07'],
-    ['Some Game v1.055 Patch Notes', '1.055'],
-    ['Some Game 1.05.5 Patch Notes', '1.05.5'],
-    ['Some Game Update 2.500.200 Patch Notes (v2.5 Hotfix 1)', '2.500.200'],
+    ['Some Game Update 1.055 Patch Notes', '01.055.000'],
+    ['Some Game (SG) Update 1.056 Patch Notes (v1.5.6)', '01.056.000'],
+    ['Some Game Patch 1.05 Details', '01.005.000'],
+    ['Some Game Version 1.003 Patch Notes Details', '01.003.000'],
+    ['Some Game update v1.07 is out', '01.007.000'],
+    ['Some Game v1.055 Patch Notes', '01.055.000'],
+    ['Some Game 1.05.5 Patch Notes', '01.005.005'],
+    ['Some Game Update 2.500.200 Patch Notes (v2.5 Hotfix 1)', '02.500.200'],
     ['Some Game Update 01.056.000 Patch Notes', '01.056.000'],
-    ['Patch Notes: Some Game Update 1.10.', '1.10'],
-    ['Some Game Update 1.055 &#8211; Patch Notes for PS5 &#038; PS5 Pro', '1.055'],
-    ['<em>Some Game</em> <a href="https://host.example.invalid/x">Update 1.055</a> Patch Notes', '1.055'],
+    ['Patch Notes: Some Game Update 1.10.', '01.010.000'],
+    ['Some Game Update 1.055 &#8211; Patch Notes for PS5 &#038; PS5 Pro', '01.055.000'],
+    ['<em>Some Game</em> <a href="https://host.example.invalid/x">Update 1.055</a> Patch Notes', '01.055.000'],
+    // Any number in the title counts when it is an official version, a bare two-part one too.
+    ['Some Game 1.05 Patch Notes', '01.005.000'],
   ]) {
     assert.equal(versionOf(title), version, title);
   }
-  // No version, a bare two-part number, a year, a firmware hint or too many parts: skipped.
-  for (const title of ['Some Game Patch Notes', 'Some Game 1.05 Patch Notes', 'Some Game Update Patch Notes for May 2026', 'Some Game Update 9.xx',
+  // No version, a year, a firmware hint or too many parts: skipped.
+  for (const title of ['Some Game Patch Notes', 'Some Game Update Patch Notes for May 2026', 'Some Game Update 9.xx',
     'Some Game Update 1.2.3.4.5', 'Some Game Update 1234.5', 'Some Game Season 4 Update', '']) {
     assert.equal(versionOf(title), null, title);
   }
+});
+
+test('parseUpdatecrazyPosts: the version is the number in the title that is an official version of the game', () => {
+  // Posts of 2026-05-01 unless said otherwise; official versions as {version, date} or bare texts (no date).
+  const versionOf = (title, official, {date = '2026-05-01T10:00:00', installed = null, ps4 = false} = {}) => {
+    const r = parsePosts([post({title, date})], 'Some Game', {official, installed, ps4});
+    return r.length === 0 ? null : r[0].version;
+  };
+  const on = (date, ...versions) => versions.map(version => ({version, date}));
+  // The game's own release number first, the console update after it: the console one is official.
+  assert.equal(versionOf('Some Game Update 1.5.6 Adds a Card Game via Patch 1.056', on('2026-04-30', '01.056.000', '01.055.000')), '01.056.000');
+  assert.equal(versionOf('Some Game Update 1.5.6 Adds a Card Game via Patch 1.056', ['01.056.000']), '01.056.000', 'without dates too');
+  assert.equal(versionOf('Some Game Hotfix 2.5.1 Released as Update 2.510.100 (v2.5.1)', ['02.510.100']), '02.510.100');
+  // The PS4 and the PS5 number in one title: the one in this console's form, also when the other
+  // is equal by value to an official version of this console.
+  const both = 'Some Game Update 1.26 (PS4) / 1.018.002 (PS5) Fixes Arrows';
+  assert.equal(versionOf(both, on('2026-04-30', '01.018.002', '01.026.000')), '01.018.002');
+  assert.equal(versionOf(both, on('2026-04-30', '01.26', '01.25'), {ps4: true}), '01.26');
+  assert.equal(versionOf('Some Game Patch 1.30/1.000.031 Adds Avatars', ['01.000.031']), '01.000.031');
+  // No number of the title is official: the post is dropped.
+  assert.equal(versionOf('Some Game Update 1.5.6 via Patch 1.056', ['01.055.000']), null);
+  assert.equal(versionOf('Some Game Update 1.056 Patch Notes', []), null);
+  assert.equal(parsePosts([post()], 'Some Game').length, 0, 'no official versions given: nothing can be kept');
+  assert.equal(parsePosts([post()], 'Some Game', {official: 'all'}).length, 0);
+});
+
+test('parseUpdatecrazyPosts: a number written another way counts only when the dates confirm it', () => {
+  const versionOf = (title, official, {date = '2026-05-01T10:00:00', installed = null} = {}) => {
+    const r = parsePosts([post({title, date})], 'Some Game', {official, installed});
+    return r.length === 0 ? null : r[0].version;
+  };
+  const on = (date, ...versions) => versions.map(version => ({version, date}));
+  // A new post with the PS4 number and the game's own patch number, an old PS5 patch of that value:
+  // never under the old patch.
+  const elden = 'Some Game Update 1.20 Released for Patch 1.14';
+  assert.equal(versionOf(elden, [...on('2026-05-01', '01.015.000'), ...on('2026-02-20', '01.014.000')]), null, 'old patch out of the window');
+  assert.equal(versionOf(elden, [...on('2026-05-01', '01.015.000'), ...on('2026-04-01', '01.014.000')]), null, 'in the window, but a newer patch is out');
+  assert.equal(versionOf(elden, [...on('2026-04-30', '01.020.000'), ...on('2026-04-01', '01.014.000')]), '01.020.000', 'the new patch has that value: under it');
+  assert.equal(versionOf(elden, ['01.014.000', '01.015.000']), null, 'no dates: a two-digit minor is not a PS5 version');
+  // The same short form, confirmed: the newest patch out by the post's day, in the window.
+  assert.equal(versionOf(elden, on('2026-04-28', '01.014.000', '01.013.000')), '01.014.000');
+  // A date missing on either side: the console's form still counts by number alone, a short one does not.
+  for (const [official, date] of [[['01.014.000'], undefined], [on('2026-04-28', '01.014.000'), null], [on(null, '01.014.000'), undefined]]) {
+    assert.equal(versionOf('Some Game Update 1.014 Patch Notes', official, {date}), '01.014.000', JSON.stringify([official, date]));
+    assert.equal(versionOf('Some Game Update 1.14 Patch Notes', official, {date}), null, JSON.stringify([official, date]));
+  }
+  // The window: from 7 days before the official day to 45 days after.
+  const at = (date, officialDate) => versionOf('Some Game Update 1.056 Patch Notes', on(officialDate, '01.056.000'), {date});
+  assert.equal(at('2026-05-01T10:00:00', '2026-05-03'), '01.056.000', 'two days before: announced early');
+  assert.equal(at('2026-05-01T10:00:00', '2026-05-08'), '01.056.000');
+  assert.equal(at('2026-05-01T10:00:00', '2026-05-09'), null, 'eight days before');
+  assert.equal(at('2026-06-15T10:00:00', '2026-05-01'), '01.056.000', '45 days after');
+  assert.equal(at('2026-06-30T10:00:00', '2026-05-01'), null, '60 days after');
+  assert.equal(at('2027-01-03T10:00:00', '2026-12-30'), '01.056.000', 'over the turn of the year');
+  assert.equal(at('2026-12-25T10:00:00', '2027-01-03'), null, 'nine days before, over the turn of the year');
+  assert.equal(at('2028-04-14T10:00:00', '2028-02-29'), '01.056.000', 'a leap day, 45 days before');
+  assert.equal(at('2028-04-15T10:00:00', '2028-02-29'), null, 'a leap day, 46 days before');
+  // Two official numbers in the window: the closest official day, then the higher version.
+  const two = 'Some Game Update 1.040 and 1.041 Patch Notes';
+  assert.equal(versionOf(two, [...on('2026-04-01', '01.040.000'), ...on('2026-04-28', '01.041.000')]), '01.041.000');
+  assert.equal(versionOf(two, [...on('2026-04-29', '01.040.000'), ...on('2026-04-02', '01.041.000')]), '01.040.000');
+  assert.equal(versionOf(two, on('2026-04-28', '01.040.000', '01.041.000')), '01.041.000');
+  assert.equal(versionOf(two, ['01.040.000', '01.041.000']), '01.041.000');
+  // A short 'A.B' read as A.000.B (as the status reads a store's): only confirmed, and not when A.B.000 is installed or official.
+  assert.equal(versionOf('Some Game Update 1.31 Patch Notes', on('2026-04-29', '01.000.031')), '01.000.031');
+  assert.equal(versionOf('Some Game Update 1.31 Patch Notes', ['01.000.031']), null);
+  assert.equal(versionOf('Some Game Update 1.31 Patch Notes', on('2026-04-29', '01.000.031'), {installed: '01.031.000'}), null);
+  assert.equal(versionOf('Some Game Update 1.31 via Patch 1.000.031', on('2026-04-29', '01.000.031', '01.031.000')), '01.000.031', 'the console form first');
+});
+
+test('dayNumber: days since 1970-01-01, over month, year and leap-day boundaries', () => {
+  assert.equal(dayNumber('1970-01-01'), null, 'before 2000: not a date the cleaner accepts');
+  assert.equal(dayNumber('2000-01-01'), 10957);
+  assert.equal(dayNumber('2026-05-01T10:00:00'), dayNumber('2026-05-01'));
+  assert.equal(dayNumber('2027-01-01') - dayNumber('2026-12-31'), 1);
+  assert.equal(dayNumber('2027-01-01') - dayNumber('2026-01-01'), 365);
+  assert.equal(dayNumber('2029-01-01') - dayNumber('2028-01-01'), 366);
+  assert.equal(dayNumber('2028-03-01') - dayNumber('2028-02-28'), 2);
+  assert.equal(dayNumber('2027-03-01') - dayNumber('2027-02-28'), 1);
+  assert.equal(dayNumber('2000-03-01') - dayNumber('2000-02-28'), 2);
+  for (const bad of ['2027-02-29', '2026-13-01', 'May 1, 2026', '', null, undefined, 7]) assert.equal(dayNumber(bad), null, String(bad));
 });
 
 test('parseUpdatecrazyPosts: the post must be about this game', () => {
@@ -354,7 +456,7 @@ test('parseUpdatecrazyPosts: nothing link-like survives', () => {
     ['<p>The update is now live and the notes are <a href="https://host.example.invalid/n">https://host.example.invalid/n</a> for all.</p>',
       'The update is now live and the notes are [link] for all.'],
   ]) {
-    assert.deepEqual(one({excerpt}), [{version: '1.020', date: '2026-05-01', text}], excerpt);
+    assert.deepEqual(one({excerpt}), [{version: '01.020.000', date: '2026-05-01', text}], excerpt);
   }
   const late = one({excerpt: '<p>The update is now live and ' + 'fixes many things '.repeat(20) + 'see https://host.example.invalid/late</p>'});
   assert.equal(late.length, 1);
@@ -371,7 +473,7 @@ test('parseUpdatecrazyPosts: nothing link-like survives', () => {
   ];
   const r = parseUpdatecrazyPosts(linky, 'Some Game');
   assert.deepEqual(r.map(note => [note.version, note.date]),
-    [['1.010', '2026-05-01'], ['1.009', '2026-05-01'], ['1.008', null], ['1.007', '2026-05-01'], ['1.006', '2026-05-01']]);
+    [['01.010.000', '2026-05-01'], ['01.009.000', '2026-05-01'], ['01.008.000', null], ['01.007.000', '2026-05-01'], ['01.006.000', '2026-05-01']]);
   for (const note of r) assert.deepEqual(Object.keys(note), NOTE_KEYS);
   const dump = JSON.stringify(r.concat(late));
   assert.equal(/http|:\/\/|www\.|host\.example|mega|AbCdEf|href/i.test(dump), false, dump);
@@ -384,16 +486,16 @@ test('parseUpdatecrazyPosts: one note per version (the newest post), at most six
     post({version: '1.020', date: '2026-05-02T09:00:00', excerpt: '<p>The middle text is now here and the same for all.</p>'}),
     post({version: '1.020.000', date: '2026-04-30T09:00:00', excerpt: '<p>The oldest text is now here and the same for all.</p>'}),
   ], 'Some Game');
-  assert.deepEqual(twice, [{version: '1.020', date: '2026-05-03', text: 'The corrected text is now here and the same for all.'}]);
+  assert.deepEqual(twice, [{version: '01.020.000', date: '2026-05-03', text: 'The corrected text is now here and the same for all.'}]);
   // Without a usable date the first post (the site lists newest first) stays.
   const undated = parseUpdatecrazyPosts([
     post({version: '1.020', date: null, excerpt: '<p>The first text is now here and the same for all.</p>'}),
     post({version: '1.020', date: 'soon', excerpt: '<p>The second text is now here and the same for all.</p>'}),
   ], 'Some Game');
-  assert.deepEqual(undated, [{version: '1.020', date: null, text: 'The first text is now here and the same for all.'}]);
+  assert.deepEqual(undated, [{version: '01.020.000', date: null, text: 'The first text is now here and the same for all.'}]);
 
   const many = ['1.9', '1.10', '1.2', '1.11', '1.3', '2.0', '1.1', '1.12', '1.4'].map(version => post({version}));
-  assert.deepEqual(parseUpdatecrazyPosts(many, 'Some Game').map(note => note.version), ['2.0', '1.12', '1.11', '1.10', '1.9', '1.4']);
+  assert.deepEqual(parseUpdatecrazyPosts(many, 'Some Game').map(note => note.version), ['02.000.000', '01.012.000', '01.011.000', '01.010.000', '01.009.000', '01.004.000']);
 });
 
 test('parseUpdatecrazyPosts: odd dates are unknown, odd posts are skipped next to good ones', () => {
@@ -406,7 +508,7 @@ test('parseUpdatecrazyPosts: odd dates are unknown, odd posts are skipped next t
 
   const r = parseUpdatecrazyPosts([null, 'x', 7, [], {id: 1}, {title: {rendered: 'Some Game Update 1.5 Patch Notes'}},
     {excerpt: {rendered: '<p>The update is now live and the same for all.</p>'}}, {title: 'Some Game Update 1.6', excerpt: 'x'}, post()], 'Some Game');
-  assert.deepEqual(r.map(note => note.version), ['1.020']);
+  assert.deepEqual(r.map(note => note.version), ['01.020.000']);
 });
 
 test('parseUpdatecrazyPosts: empty list and wrong shapes', () => {
@@ -441,9 +543,9 @@ test('parseUpdatecrazyPosts: a hostile body does not stall', () => {
 
 test('fetchTitle: one GET with the game name as the query, 1 MiB cap, 25 s to answer', async () => {
   const http = fakeHttp({status: 200, headers: {'content-type': 'application/json'}, text: JSON.stringify(kcd2)});
-  const r = await updatecrazy.fetchTitle(source, http, ps5Title);
+  const r = await updatecrazy.fetchTitle(source, http, ps5Title, hint);
   assert.deepEqual(r, {notes: parseUpdatecrazyPosts(kcd2, KCD2)});
-  assert.deepEqual(r.notes.map(note => note.version), ['1.056', '1.055']);
+  assert.deepEqual(r.notes.map(note => note.version), ['01.056.000', '01.055.000']);
   assert.equal(http.calls.length, 1);
   assert.equal(http.calls[0].url,
     'https://updatecrazy.com/wp-json/wp/v2/posts?search=Kingdom%20Come%20Deliverance%202&per_page=12&orderby=date&_fields=date,title,excerpt');
@@ -454,7 +556,7 @@ test('fetchTitle: one GET with the game name as the query, 1 MiB cap, 25 s to an
 test('fetchTitle: the query is URL-encoded and every {query} is replaced', async () => {
   const http = fakeHttp({status: 200, headers: {}, text: '[]'});
   const r = await updatecrazy.fetchTitle({...source, url: 'https://notes.example.invalid/{query}/posts?search={query}'}, http,
-    {...ps5Title, name: "Marvel's Spider-Man 2 & Friends? #1/2"});
+    {...ps5Title, name: "Marvel's Spider-Man 2 & Friends? #1/2"}, hint);
   assert.deepEqual(r, {notes: []});
   assert.equal(http.calls[0].url, 'https://notes.example.invalid/Marvel%20Spider%20Man%202%20Friends%201%202/posts?search=Marvel%20Spider%20Man%202%20Friends%201%202');
 });
@@ -462,20 +564,32 @@ test('fetchTitle: the query is URL-encoded and every {query} is replaced', async
 test('fetchTitle: a title without a usable name is not asked about', async () => {
   const http = fakeHttp({status: 200, headers: {}, text: '[]'});
   for (const name of ['PPSA21704', '', 'II', null, undefined]) {
-    assert.deepEqual(await updatecrazy.fetchTitle(source, http, {...ps5Title, name}), {notes: []}, String(name));
+    assert.deepEqual(await updatecrazy.fetchTitle(source, http, {...ps5Title, name}, hint), {notes: []}, String(name));
   }
   assert.equal(http.calls.length, 0);
 });
 
+test('fetchTitle: without an official version to read the posts against nothing is asked', async () => {
+  const http = fakeHttp({status: 200, headers: {}, text: JSON.stringify(kcd2)});
+  for (const without of [undefined, null, {}, {official: []}, {official: ['Latest', null]}, {official: '01.056.000'}]) {
+    assert.deepEqual(await updatecrazy.fetchTitle(source, http, ps5Title, without), {notes: []}, JSON.stringify(without));
+  }
+  assert.equal(http.calls.length, 0);
+  // With one: asked once, a note for that version only.
+  const r = await updatecrazy.fetchTitle(source, http, ps5Title, {official: ['01.056.000']});
+  assert.deepEqual(r.notes.map(note => note.version), ['01.056.000']);
+  assert.equal(http.calls.length, 1);
+});
+
 test('fetchTitle: 200 with an empty list means no notes', async () => {
   const http = fakeHttp({status: 200, headers: {}, text: '[]'});
-  assert.deepEqual(await updatecrazy.fetchTitle(source, http, ps5Title), {notes: []});
+  assert.deepEqual(await updatecrazy.fetchTitle(source, http, ps5Title, hint), {notes: []});
 });
 
 test('fetchTitle: 404 and other statuses fail the source with the status only', async () => {
   for (const status of [404, 403, 429, 500, 502, 503, 301, 204, 304]) {
     const http = fakeHttp({status, headers: {}, text: '{"code":"rest_no_route","message":"see https://blocked.example.invalid/why"}'});
-    await assert.rejects(updatecrazy.fetchTitle(source, http, ps5Title), (e) => {
+    await assert.rejects(updatecrazy.fetchTitle(source, http, ps5Title, hint), (e) => {
       assert.equal(e instanceof SourceFormatError, true, String(status));
       assert.equal(e.message, 'status ' + status);
       return true;
@@ -485,13 +599,13 @@ test('fetchTitle: 404 and other statuses fail the source with the status only', 
 
 test('fetchTitle: 200 with an HTML body or JSON of another shape fails the source and leaks nothing', async () => {
   const page = fakeHttp({status: 200, headers: {'content-type': 'text/html'}, text: '<!DOCTYPE html><html><a href="https://challenge.example.invalid/x">Just a moment...</a></html>'});
-  await assert.rejects(updatecrazy.fetchTitle(source, page, ps5Title), (e) => {
+  await assert.rejects(updatecrazy.fetchTitle(source, page, ps5Title, hint), (e) => {
     assert.equal(e instanceof SourceFormatError, true);
     assert.equal(e.message, 'answer is not JSON');
     return true;
   });
   for (const text of ['{"code":"rest_forbidden","message":"https://x.example.invalid"}', '"text"', '5', 'null', '["https://x.example.invalid"]']) {
-    await assert.rejects(updatecrazy.fetchTitle(source, fakeHttp({status: 200, headers: {}, text}), ps5Title), (e) => {
+    await assert.rejects(updatecrazy.fetchTitle(source, fakeHttp({status: 200, headers: {}, text}), ps5Title, hint), (e) => {
       assert.equal(e instanceof SourceFormatError, true, text);
       assert.equal(/http|example|Kingdom|updatecrazy/i.test(e.message), false, e.message);
       return true;
@@ -501,7 +615,7 @@ test('fetchTitle: 200 with an HTML body or JSON of another shape fails the sourc
 
 test('fetchTitle: transport errors pass through untouched', async () => {
   const boom = new HttpError('timeout', 'no answer from updatecrazy.com in 20000 ms');
-  await assert.rejects(updatecrazy.fetchTitle(source, fakeHttp(boom), ps5Title), (e) => {
+  await assert.rejects(updatecrazy.fetchTitle(source, fakeHttp(boom), ps5Title, hint), (e) => {
     assert.equal(e, boom);
     return true;
   });

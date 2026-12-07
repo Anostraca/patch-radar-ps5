@@ -6,21 +6,25 @@
 // Everything runs on the render thread. The first frame is drawn before the installed scan, the
 // list is drawn from the cached state as soon as the scan is done, and source checks run in the
 // background (a few requests at a time, see core/http.js), updating the rows as answers arrive.
-import {useCallback, useEffect, useMemo, useRef, useState} from 'react';
-import {View, Text, Image, FocusScope, FileSystem, Http, DeviceInfo, BackHandler} from '@ps5-react/core';
+import {memo, useCallback, useEffect, useMemo, useRef, useState} from 'react';
+import {View, Text, Image, FocusScope, FileSystem, Http, DeviceInfo, BackHandler, Controller, useController, useFocus} from '@ps5-react/core';
 import background from '../../assets/background.png';
 import mark from '../../assets/mark.png';
-import {scanInstalled} from '../core/scan.js';
+import {createScan, scanInstalled, scanTitle} from '../core/scan.js';
 import {createHttpClient} from '../core/http.js';
 import {createStore, emptyState} from '../core/store.js';
 import {computeGame} from '../core/status.js';
 import {createRefresher, planJobs} from '../core/refresh.js';
 import {adapters} from '../core/sources/index.js';
-import {FILTERS, FILTER_LABELS, buildRows, summary, stepFilter, toggleHidden, toggleSource, buildDebug, createGameCache} from './model.js';
-import {clip, displayName, firmwareText} from './format.js';
+import {
+  FILTERS, FILTER_LABELS, buildRows, summary, stepFilter, toggleHidden, toggleSource, buildDebug, createGameCache, EXIT_CLOSED, exitDialogStep,
+  progressFraction, ANY_FORMAT, formatOptions, formatWindow, stepFormat, isDpadStep, mergeScan, replaceTitle, focusAfter, progressLabel,
+} from './model.js';
+import {clip, displayName, firmwareText, clockText, localOffsetMinutes, msToNextMinute} from './format.js';
 import {GameList} from './GameList.jsx';
 import {GameDetail} from './GameDetail.jsx';
 import {SourcesScreen} from './SourcesScreen.jsx';
+import {Hint} from './Hint.jsx';
 import {startMusic, stopMusic, setMusicEnabled, isMusicPlaying} from './music.js';
 
 // The button shown for the sources screen. OPTIONS is bound too, but whether the host passes it to
@@ -30,7 +34,9 @@ export const SOURCES_BUTTON = 'R2';
 const OWN_TITLE_ID = 'PPSA99562';
 const SCAN_DELAY_MS = 500; // lets "Reading installed games..." reach the screen before the scan blocks the thread
 const FIRST_REFRESH_DELAY_MS = 300; // lets the cached list reach the screen before the first request
-const RECHECK_MS = 60000; // the due check inside the refresher makes this a no-op until a source interval has passed
+// Reading the installed games again before a refresh: this much of it per timer turn, then the
+// screen gets its frame. A file takes what the console's disk takes, so the share is in time.
+const SCAN_SLICE_MS = 6;
 const DEBUG_NAME = 'debug';
 const MESSAGE_BYTES = 200;
 
@@ -39,7 +45,11 @@ const NO_GAMES_TEXT = 'No installed games found.';
 
 // Labels are in the numeral face, in capitals with wide spacing; only a count carries a colour.
 const head = 'font-num text-row text-dim tracking-[0.08em]';
-const hint = 'font-num text-label text-dim tracking-[0.12em]';
+const hint = 'font-num text-label text-dim tracking-[0.12em]'; // as in Hint.jsx: a class string cannot be imported
+
+// Lists of buttons for a hint: the same objects on every render.
+const FILTER_BUTTONS = ['l1', 'r1'];
+const CLOSE_BUTTONS = ['circle', SOURCES_BUTTON];
 
 const messageOf = error => String((error && error.message) || error);
 
@@ -86,6 +96,100 @@ function Notice({text}) {
   );
 }
 
+// How far a refresh run is, in the gap between the header and the tabs: over the content's whole
+// width and outside the layout, so nothing moves when it comes and goes. `fraction` is 0 to 1, or
+// null between runs. On its own so that a finished job redraws this and the count beside the
+// totals, not the panes.
+const RefreshBar = memo(function RefreshBar({fraction}) {
+  if (fraction === null) return null;
+  return (
+    <View className="absolute left-[44px] right-[44px] top-[86px] h-[4px] bg-neon/15">
+      <View className="h-[4px] bg-neon" style={{width: `${Math.round(fraction * 1000) / 10}%`}} />
+    </View>
+  );
+});
+
+// The console's version, and under it the date and time when the host tells its time zone
+// (`clock` is null when it does not: then the box has the header's height to itself).
+const Corner = memo(function Corner({firmware, clock}) {
+  return (
+    <View className="h-[48px] items-end justify-center gap-[2px]">
+      <View className={clock !== null ? 'h-[30px] px-[14px] justify-center border border-neon' : 'h-[36px] px-[14px] justify-center border border-neon'}>
+        <Text className="font-head text-row text-fg tracking-[0.1em]">{firmware ? `FW ${firmware}` : 'FW ?'}</Text>
+      </View>
+      {clock !== null ? <Text className="font-num text-label text-dim tracking-[0.08em]">{clock}</Text> : null}
+    </View>
+  );
+});
+
+// One value of the format filter. Smaller than a status tab: the status is the first filter.
+function Chip({label, active}) {
+  return (
+    <View className="h-[18px] justify-center">
+      <Text className={active ? 'font-num text-label text-neon tracking-[0.12em]' : 'font-num text-label text-dim tracking-[0.12em]'}>{label}</Text>
+      {active ? <View className="absolute left-0 right-0 bottom-0 h-[2px] bg-neon" /> : null}
+    </View>
+  );
+}
+
+// The format filter, a slim row under the status tabs: `ANY` and the formats newer versions are
+// listed in, the chosen one marked like the active tab. The directional pad's left and right step
+// through them and stop at the ends. The row is there also when ANY is all there is; values that
+// do not fit are counted at the side they are on (see formatWindow).
+const FormatRow = memo(function FormatRow({options, value}) {
+  const {chips, before, after} = formatWindow(options, value);
+  return (
+    <View className="h-[18px] flex-row items-center justify-between">
+      <View className="flex-row items-center gap-[22px]">
+        <Text className="w-[64px] font-num text-label text-dim/60 tracking-[0.12em]">FORMAT</Text>
+        {before > 0 ? <Text className="font-num text-label text-dim/60 tracking-[0.12em]">{`+${before}`}</Text> : null}
+        {chips.map(name => <Chip key={name} label={name} active={name === value} />)}
+        {after > 0 ? <Text className="font-num text-label text-dim/60 tracking-[0.12em]">{`+${after}`}</Text> : null}
+      </View>
+      <Hint button="dpad-lr" label="FORMAT" />
+    </View>
+  );
+});
+
+const exitButton = 'w-[170px] h-[46px] items-center justify-center border border-neon/25 focused:border-neon focused:bg-neon/15';
+
+// Asks before Circle leaves the app, over the dimmed main screen. STAY has the focus; `onPress`
+// gets 'stay', 'exit' or 'circle'. While it is up no button reaches the main screen (`onAction`
+// sees their names), and when it goes the list has the focus where it was.
+function ExitDialog({onPress, onAction}) {
+  const back = () => {
+    onPress('circle');
+    return true;
+  };
+  const action = name => {
+    onAction(name);
+    return true;
+  };
+  return (
+    <FocusScope trap autoFocus onBack={back} onAction={action}>
+      <View className="absolute inset-0 items-center justify-center bg-ink/60">
+        <View className="px-[44px] py-[30px] gap-[24px] items-center border border-neon bg-ink">
+          <Text className="font-head text-title text-fg tracking-[0.2em]">EXIT PATCH RADAR?</Text>
+          <View className="flex-row gap-6">
+            <View focusable autoFocus onPress={() => onPress('stay')} className={exitButton}>
+              <Text className="font-head text-row text-fg tracking-[0.1em]">STAY</Text>
+            </View>
+            <View focusable onPress={() => onPress('exit')} className={exitButton}>
+              <Text className="font-head text-row text-fg tracking-[0.1em]">EXIT</Text>
+            </View>
+          </View>
+          <View className="flex-row items-center gap-[10px]">
+            <Hint button="cross" label="SELECT" />
+            <Text className={hint}>·</Text>
+            <Hint button="circle" label="STAY" />
+          </View>
+          <Corners />
+        </View>
+      </View>
+    </FocusScope>
+  );
+}
+
 export function App() {
   // What the timers and button handlers read and write. React state below mirrors the parts that
   // are drawn; handlers never wait for a render to see the current value.
@@ -94,8 +198,10 @@ export function App() {
     liveRef.current = {
       phase: 'starting', store: null, refresher: null,
       titles: [], sources: [], state: emptyState(), config: {firmware: null, hidden: [], music: true},
-      firmwareRaw: null, firmwareUsed: null, scanErrors: [], scanDebug: undefined,
-      focusedId: null, sourcesOpen: false, actionsSeen: [], lastRun: null,
+      firmwareRaw: null, firmwareUsed: null, utcOffset: null, scanErrors: [], scanDebug: undefined,
+      focusedId: null, sourcesOpen: false, exit: EXIT_CLOSED, actionsSeen: [], lastRun: null,
+      rows: [], scanning: false, scanTimer: null, lastScan: null, follow: null,
+      format: ANY_FORMAT, formats: [ANY_FORMAT],
       views: createGameCache(computeGame), // one view per title, computed again only when its data changed
     };
   }
@@ -105,10 +211,13 @@ export function App() {
   const [cache, setCache] = useState(live.state);
   const [hidden, setHidden] = useState(live.config.hidden);
   const [filter, setFilter] = useState(FILTERS[0]);
+  const [format, setFormat] = useState(ANY_FORMAT); // for this session: not kept in config.json
   const [focusedId, setFocusedId] = useState(null);
   const [progress, setProgress] = useState(null);
   const [sourcesOpen, setSourcesOpen] = useState(false);
   const [music, setMusic] = useState(true);
+  const [exitOpen, setExitOpen] = useState(false);
+  const [scanFailed, setScanFailed] = useState(false); // the installed games could not be read again; the list is the last one read
   const [, setTick] = useState(0);
 
   const writeDebug = useCallback(() => {
@@ -118,7 +227,7 @@ export function App() {
       live.store.writeDebug(DEBUG_NAME, buildDebug({
         stage: live.phase, now: Date.now(), titles: live.titles, games, sources: live.sources, state: live.state,
         scanErrors: live.scanErrors, scanDebug: live.scanDebug, firmwareRaw: live.firmwareRaw, firmwareUsed: live.firmwareUsed,
-        actionsSeen: live.actionsSeen, lastRun: live.lastRun,
+        actionsSeen: live.actionsSeen, lastRun: live.lastRun, lastScan: live.lastScan,
         music: {enabled: live.config.music !== false, playing: isMusicPlaying()},
       }));
     } catch {
@@ -126,20 +235,59 @@ export function App() {
     }
   }, []);
 
-  // Starts a refresh run unless one is in progress. `manual` runs always leave a debug record.
-  const runRefresh = useCallback((options, manual) => {
-    const refresher = live.refresher;
-    if (!refresher || live.phase !== 'ready' || refresher.isRunning()) return;
-    const startedAt = Date.now();
-    let planned = 0;
+  // How many requests a run would make now.
+  const plannedJobs = options => {
     try {
-      planned = planJobs(live.state, live.sources, adapters, live.titles, startedAt, options).length;
+      return planJobs(live.state, live.sources, adapters, live.titles, Date.now(), options).length;
     } catch {
-      planned = 0;
+      return 0;
     }
+  };
+
+  // What the console says about itself and can change while the app is open: the firmware, and the
+  // clock's offset (summer time). When it cannot be asked, what was known stays.
+  const readDevice = () => {
+    try {
+      const info = DeviceInfo.get();
+      live.firmwareRaw = info && info.firmware !== undefined ? info.firmware : null;
+      live.utcOffset = localOffsetMinutes(info);
+    } catch {
+      return;
+    }
+    live.firmwareUsed = firmwareText(live.firmwareRaw, live.config.firmware);
+  };
+
+  // The list of installed games after it was read again, whole or one title of it (see mergeScan).
+  // A game that is gone leaves the views and, when the cursor was on it, hands the cursor on.
+  const applyTitles = (merged, startedAt, ms) => {
+    // Rows above the cursor may come or go: the cursor is to stay on its game (see the effect on `rows`).
+    if (merged.titles !== live.titles) live.follow = focusAfter(live.rows.map(row => row.titleId), merged.removed, live.focusedId);
+    if (merged.removed.length > 0) {
+      live.views.forget(merged.removed);
+      const next = focusAfter(live.rows.map(row => row.titleId), merged.removed, live.focusedId);
+      if (next !== live.focusedId) {
+        live.focusedId = next;
+        setFocusedId(next);
+      }
+    }
+    live.titles = merged.titles;
+    live.lastScan = {at: startedAt, ms, added: merged.added.length, removed: merged.removed.length, changed: merged.changed.length, kept: merged.kept};
+    setSession(current => (current.titles === live.titles && current.firmware === live.firmwareUsed
+      ? current : {...current, titles: live.titles, firmware: live.firmwareUsed}));
+  };
+
+  // The run itself: asks the sources about the games in the list.
+  const startRun = (options, manual) => {
+    const startedAt = Date.now();
+    // A run trims the cache to the installed games and saves it: never with an empty list.
+    if (live.titles.length === 0) {
+      setProgress(null);
+      return;
+    }
+    const planned = plannedJobs(options);
     // Shown at once; the first answer can take seconds.
-    if (planned > 0) setProgress({done: 0, total: planned});
-    refresher.start(options).then(result => {
+    setProgress(planned > 0 ? {done: 0, total: planned} : null);
+    live.refresher.start(options).then(result => {
       setProgress(null);
       setTick(tick => tick + 1);
       if (!manual && result.done === 0) return; // a tick with nothing due
@@ -147,6 +295,82 @@ export function App() {
         slowed: result.slowed, retried: result.retried, serial: result.serial, net: result.net};
       writeDebug();
     });
+  };
+
+  // Refresh this: that game's installed version and name are read again first. A game that is no
+  // longer installed leaves the list, and nothing is asked about it.
+  const rescanTitle = titleId => {
+    const startedAt = Date.now();
+    let read;
+    try {
+      read = scanTitle(FileSystem, titleId);
+    } catch (error) {
+      read = {present: null, title: null, errors: [messageOf(error)], failed: true};
+    }
+    readDevice();
+    if (read.errors.length > 0) live.scanErrors = read.errors.concat(live.scanErrors.filter(text => !read.errors.includes(text)));
+    setScanFailed(read.present === null);
+    // Not read: the game stays as it was known.
+    const merged = read.present === false ? replaceTitle(live.titles, titleId, null)
+      : read.present === true && !read.failed ? replaceTitle(live.titles, titleId, read.title)
+        : replaceTitle(live.titles, null, null);
+    applyTitles(merged, startedAt, Date.now() - startedAt);
+    return read.present !== false;
+  };
+
+  // Starts a refresh unless one is in progress. `manual` runs always leave a debug record. With
+  // `rescan` the installed games are read again first (one game for a run about one game): in
+  // turns of SCAN_SLICE_MS, so that the screen keeps its frames while the files are read.
+  const runRefresh = useCallback((options, manual, rescan = true) => {
+    const refresher = live.refresher;
+    if (!refresher || live.phase !== 'ready' || live.scanning || refresher.isRunning()) return;
+    if (!rescan) {
+      startRun(options, manual);
+      return;
+    }
+    if (typeof options.titleId === 'string') {
+      if (rescanTitle(options.titleId)) startRun(options, manual);
+      else writeDebug();
+      return;
+    }
+    const startedAt = Date.now();
+    let spent = 0;
+    let scan = null;
+    live.scanning = true;
+    const finish = result => {
+      live.scanning = false;
+      live.scanTimer = null;
+      readDevice();
+      const merged = mergeScan(live.titles, result.titles, result.failed);
+      // A scan that found nothing: the list stays, the errors say why.
+      setScanFailed(merged.kept);
+      live.scanErrors = merged.kept && result.errors.length === 0 ? ['rescan: no installed games found, list kept'] : result.errors;
+      if (!merged.kept) live.scanDebug = result.debug;
+      applyTitles(merged, startedAt, spent);
+      startRun(options, manual);
+    };
+    const turn = () => {
+      const from = Date.now();
+      let result = null;
+      try {
+        if (scan === null) scan = createScan(FileSystem, {ownTitleId: OWN_TITLE_ID});
+        let finished = false;
+        do {
+          finished = scan.step();
+        } while (!finished && Date.now() - from < SCAN_SLICE_MS);
+        if (finished) result = scan.result();
+      } catch (error) {
+        result = {titles: [], errors: [messageOf(error)], debug: {ps4: []}, failed: []};
+      }
+      spent += Date.now() - from;
+      if (result !== null) {
+        finish(result);
+        return;
+      }
+      setProgress({phase: 'scan', done: scan.done, total: scan.total});
+      live.scanTimer = setTimeout(turn, 0);
+    };
+    turn();
   }, []);
 
   useEffect(() => {
@@ -163,6 +387,7 @@ export function App() {
         try {
           const info = DeviceInfo.get();
           firmwareRaw = info && info.firmware !== undefined ? info.firmware : null;
+          live.utcOffset = localOffsetMinutes(info);
         } catch {
           firmwareRaw = null;
         }
@@ -201,16 +426,23 @@ export function App() {
       // A scan without titles starts no refresh, now or later (runRefresh wants 'ready'): a run prunes
       // the cache to the installed titles and saves it, and an empty list would wipe it.
       if (next.phase !== 'ready') return;
-      firstRefresh = setTimeout(() => runRefresh({}, true), FIRST_REFRESH_DELAY_MS);
-      recheck = setInterval(() => {
-        setTick(tick => tick + 1); // ages on screen move on
-        runRefresh({}, false);
-      }, RECHECK_MS);
+      // The games were read a moment ago: the first run does not read them again.
+      firstRefresh = setTimeout(() => runRefresh({}, true, false), FIRST_REFRESH_DELAY_MS);
+      // Once a minute, as the minute changes: the clock and the ages on screen move on, and
+      // sources that are due are checked (a no-op until a source's interval has passed). The
+      // installed games are read again only for a tick that has something to ask.
+      const everyMinute = () => {
+        setTick(tick => tick + 1);
+        runRefresh({}, false, plannedJobs({}) > 0);
+        recheck = setTimeout(everyMinute, msToNextMinute(Date.now()));
+      };
+      recheck = setTimeout(everyMinute, msToNextMinute(Date.now()));
     }, SCAN_DELAY_MS);
     return () => {
       clearTimeout(scan);
       if (firstRefresh !== null) clearTimeout(firstRefresh);
-      if (recheck !== null) clearInterval(recheck);
+      if (recheck !== null) clearTimeout(recheck);
+      if (live.scanTimer !== null) clearTimeout(live.scanTimer);
     };
   }, []);
 
@@ -236,8 +468,24 @@ export function App() {
     setFocusedId(titleId);
   }, []);
 
+  // Every button that can touch the exit dialog goes through here: 'circle', the dialog's 'stay'
+  // and 'exit', and the main screen's buttons, which get 'pass' back only while no dialog is up.
+  const press = useCallback(button => {
+    const {dialog, effect} = exitDialogStep(live.exit, button, live.sourcesOpen);
+    live.exit = dialog;
+    setExitOpen(dialog.open);
+    if (effect === 'close-sources') {
+      closeSources();
+    } else if (effect === 'exit') {
+      stopMusic(); // fades out instead of being cut off
+      BackHandler.exitApp();
+    }
+    return effect;
+  }, []);
+
   const onAction = useCallback(action => {
     record(action);
+    if (press(action) !== 'pass') return true;
     switch (action) {
       case 'triangle':
         runRefresh({force: true}, true);
@@ -267,6 +515,27 @@ export function App() {
     }
   }, []);
 
+  // Left and right on the directional pad step the format filter. They reach the app past the
+  // focus manager (which has nowhere to go sideways from the list), so the screens over the list
+  // are asked about here. The first press of each is noted in the debug record.
+  useController(action => {
+    if (action !== 'left' && action !== 'right') return;
+    if (live.phase !== 'ready' || live.sourcesOpen || live.exit.open) return;
+    // The left stick sends the same two actions: only the directional pad steps the format.
+    let pad = null;
+    try {
+      pad = Controller.getState();
+    } catch {
+      pad = null;
+    }
+    if (!isDpadStep(action, pad)) return;
+    record(action);
+    const next = stepFormat(live.formats, live.format, action === 'left' ? -1 : 1);
+    if (next === live.format) return;
+    live.format = next;
+    setFormat(next);
+  });
+
   // Cross on a row of the sources screen: the source is used from the next refresh on, or no longer.
   const onToggleSource = useCallback(id => {
     if (!live.store) return;
@@ -291,14 +560,9 @@ export function App() {
     if (action === 'options' || action === 'r2') closeSources();
   }, []);
 
-  // Circle: close the sources screen, else leave the app.
+  // Circle: close the sources screen or the exit dialog, else ask whether to leave the app.
   const onBack = useCallback(() => {
-    if (live.sourcesOpen) {
-      closeSources();
-    } else {
-      stopMusic(); // fades out instead of being cut off
-      BackHandler.exitApp();
-    }
+    press('circle');
     return true;
   }, []);
 
@@ -320,7 +584,20 @@ export function App() {
     () => titles.map(title => live.views.get(title, cache, sources, adapters, firmware)),
     [titles, cache, sources, firmware],
   );
-  const rows = useMemo(() => buildRows(games, filter, hidden), [games, filter, hidden]);
+  // The formats to choose from follow the data; a chosen one stays chosen, and in the row, when it is gone from it.
+  const formats = useMemo(() => formatOptions(games, format), [games, format]);
+  live.formats = formats;
+  const rows = useMemo(() => buildRows(games, filter, hidden, format), [games, filter, hidden, format]);
+  live.rows = rows;
+  // The list keeps the cursor on its place, not on its game. After the installed games were read
+  // again the cursor goes back to the game it was on, when that row is near enough to be on screen
+  // or next to it (a row further away does not exist to be focused: the cursor then stays in place).
+  const {focus} = useFocus();
+  useEffect(() => {
+    const want = live.follow;
+    live.follow = null;
+    if (typeof want === 'string' && want !== live.focusedId && !live.sourcesOpen && !live.exit.open && rows.some(row => row.titleId === want)) focus(want);
+  }, [rows]);
   // Stores that are turned off: the detail pane says so in their place.
   const offStores = useMemo(
     () => sources.filter(source => !source.enabled && adapters[source.type] && adapters[source.type].kind === 'store').map(source => source.id),
@@ -335,7 +612,8 @@ export function App() {
   const now = Date.now();
   const notice = phase === 'starting' ? 'Reading installed games...'
     : phase !== 'ready' ? clip(displayName(session.message), MESSAGE_BYTES) : null;
-  const emptyText = filter === 'hidden' ? 'No hidden games. L2 hides the selected game.' : 'No games in this filter.';
+  const emptyText = format !== ANY_FORMAT ? `No games with a newer ${format} version.`
+    : filter === 'hidden' ? 'No hidden games.' : 'No games in this filter.';
 
   return (
     <View className="w-screen h-screen bg-ink">
@@ -354,20 +632,22 @@ export function App() {
                 {totals.needFirmware > 0
                   ? <Count n={totals.needFirmware} word={totals.needFirmware === 1 ? 'NEEDS NEWER FW' : 'NEED NEWER FW'} tone="warn" />
                   : null}
-                {progress ? <Text className={head}>{`REFRESHING ${progress.done}/${progress.total}`}</Text> : null}
+                {progress ? <Text className={head}>{progressLabel(progress)}</Text>
+                  : scanFailed ? <Text className="font-num text-row text-warn tracking-[0.08em]">LOCAL SCAN FAILED</Text> : null}
               </View>
             ) : null}
-            {phase === 'ready' ? (
-              <View className="h-[36px] px-[14px] justify-center border border-neon">
-                <Text className="font-head text-row text-fg tracking-[0.1em]">{firmware ? `FW ${firmware}` : 'FW ?'}</Text>
-              </View>
-            ) : null}
+            {phase === 'ready' ? <Corner firmware={firmware} clock={clockText(now, live.utcOffset)} /> : null}
           </View>
-          <View className="h-[30px] flex-row items-center justify-between border-b border-neon/25">
-            <View className="flex-row items-center gap-[30px]">
-              {FILTERS.map(name => <Tab key={name} label={FILTER_LABELS[name].toUpperCase()} active={name === filter} />)}
+          <RefreshBar fraction={phase === 'ready' ? progressFraction(progress) : null} />
+          {/* The two filters, each with its buttons at the right edge: by status, and under it by format. */}
+          <View className="gap-[6px]">
+            <View className="h-[30px] flex-row items-center justify-between border-b border-neon/25">
+              <View className="flex-row items-center gap-[30px]">
+                {FILTERS.map(name => <Tab key={name} label={FILTER_LABELS[name].toUpperCase()} active={name === filter} />)}
+              </View>
+              <Hint button={FILTER_BUTTONS} label="STATUS" />
             </View>
-            <Text className={hint}>L1 / R1 FILTER</Text>
+            <FormatRow options={formats} value={format} />
           </View>
           {notice !== null ? (
             <View className="flex-1">
@@ -376,31 +656,34 @@ export function App() {
           ) : (
             <View className="flex-1 flex-row gap-6">
               <View className="w-[500px] py-[10px] border border-neon/25 bg-panel/80">
-                <GameList rows={rows} emptyText={emptyText} onFocusTitle={onFocusTitle} />
+                <GameList rows={rows} format={format} emptyText={emptyText} emptyButton={filter === 'hidden' && format === ANY_FORMAT ? 'l2' : null}
+                  onFocusTitle={onFocusTitle} />
                 <Corners />
               </View>
               <View className="flex-1 border border-neon/25 bg-panel/80">
-                <GameDetail game={focusedGame} hidden={focusedGame !== null && hidden.includes(focusedGame.titleId)} now={now} offStores={offStores} />
+                <GameDetail game={focusedGame} hidden={focusedGame !== null && hidden.includes(focusedGame.titleId)} now={now} offStores={offStores}
+                  format={format} />
                 <Corners />
               </View>
             </View>
           )}
           <View className="h-[18px] flex-row items-center justify-between">
             <View className="flex-row items-center gap-[34px]">
-              <Text className={hint}>TRIANGLE REFRESH ALL</Text>
-              <Text className={hint}>SQUARE REFRESH THIS</Text>
-              <Text className={hint}>L2 HIDE / SHOW</Text>
-              <Text className={hint}>{`${SOURCES_BUTTON} SOURCES`}</Text>
-              <Text className={hint}>CIRCLE EXIT</Text>
+              <Hint button="triangle" label="REFRESH ALL" />
+              <Hint button="square" label="REFRESH THIS" />
+              <Hint button="l2" label="HIDE / SHOW" />
+              <Hint button={SOURCES_BUTTON} label="SOURCES" />
+              <Hint button="circle" label="EXIT" />
             </View>
             <Text className={hint}>VERSION INFO ONLY · NO DOWNLOADS</Text>
           </View>
         </View>
       </FocusScope>
       {sourcesOpen ? (
-        <SourcesScreen sources={sources} state={cache} adapters={adapters} now={now} closeLabel={`CLOSE (CIRCLE OR ${SOURCES_BUTTON})`}
+        <SourcesScreen sources={sources} state={cache} adapters={adapters} now={now} closeButtons={CLOSE_BUTTONS}
           onClose={closeSources} onAction={onSourcesAction} onToggle={onToggleSource} music={music} onToggleMusic={onToggleMusic} />
       ) : null}
+      {exitOpen ? <ExitDialog onPress={press} onAction={record} /> : null}
     </View>
   );
 }
