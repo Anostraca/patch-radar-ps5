@@ -15,6 +15,9 @@ const LABEL_VERSION = /(?:^|[^A-Za-z0-9])([vV]\d{1,3}(?:\.\d{1,3}){1,3})(?![\d.x
 // Firmware hint ("12.xx"): never a game version.
 const LABEL_FIRMWARE = /(?:^|[^\d.])(\d{1,2})\.xx(?![A-Za-z0-9])/i;
 const FIRST_WORD = /^\s*([A-Za-z]+)(?![A-Za-z0-9])/;
+// A format word standing on its own inside a label ("EUR exFAT 1.05 Base", "Fpkg - Host"); not
+// part of a file or host name ("a.rar", "pkg-host").
+const LABEL_FORMAT = /(?:^|[^A-Za-z0-9.-])(fpkg|pkg|ffpkg|exfat|ffpfsc|ffpfs|folder|rar|zip|7z)(?![A-Za-z0-9.-])/gi;
 
 function isPlainObject(value) {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -38,6 +41,21 @@ function versionOf(entry, label) {
   return m ? cleanVersion(m[1]) : null;
 }
 
+// The entry's own format; when it names none ("binary"), a format word of the label. A package or
+// image word wins over an archive word: "exFAT ... RAR" is an exFAT image, packed.
+function formatOf(entry, label) {
+  const own = normalizeFormat(entry.format);
+  if (own !== null) return own;
+  let archive = null;
+  LABEL_FORMAT.lastIndex = 0;
+  for (let m = LABEL_FORMAT.exec(label); m !== null; m = LABEL_FORMAT.exec(label)) {
+    const format = normalizeFormat(m[1]);
+    if (format !== 'Archive') return format;
+    archive = format;
+  }
+  return archive;
+}
+
 function regionOf(label) {
   const m = FIRST_WORD.exec(label);
   if (!m) return null;
@@ -58,12 +76,12 @@ export function parseOverdriveReleases(json) {
     if (!isEntry(entry)) continue;
     entries += 1;
     if (!keptCategory(entry.category)) continue;
-    // The label is only read for a version, a region word and a firmware hint;
-    // it is never copied.
+    // The label is only read for a version, a format word, a region word and a
+    // firmware hint; it is never copied.
     const label = typeof entry.label === 'string' ? entry.label : '';
     releases.push({
       version: versionOf(entry, label),
-      format: normalizeFormat(entry.format),
+      format: formatOf(entry, label),
       region: regionOf(label),
       note: noteOf(label),
     });

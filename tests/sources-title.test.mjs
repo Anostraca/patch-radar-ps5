@@ -151,6 +151,30 @@ test('parseOverdriveReleases: unknown format is null, known ones are normalised'
   assert.equal(one(undefined).format, null);
 });
 
+test('parseOverdriveReleases: an entry without a known format takes a format word of its label', () => {
+  const one = (format, label) => parseOverdriveReleases([{format, version: '', category: 'game', label}])[0].format;
+  assert.equal(one('binary', 'Fpkg - Host'), 'PKG');
+  assert.equal(one('binary', 'EUR exFAT 1.05 Base - Host'), 'exFAT');
+  assert.equal(one('binary', 'USA 9.xx Base FFPFSC - Host'), 'FFPFSC');
+  assert.equal(one('binary', 'EUR 9.xx BackPort 5.xx ZIP 7.xx - Host'), 'Archive');
+  assert.equal(one('binary', 'EUR 9.xx Base RAR #2 - Host'), 'Archive');
+  assert.equal(one('binary', 'Folder dump - Host'), 'Folder');
+  assert.equal(one(undefined, 'PKG (Host)'), 'PKG');
+  // A package or image word wins over an archive word, in either order.
+  assert.equal(one('binary', 'RAR exFAT Base'), 'exFAT');
+  assert.equal(one('binary', 'exFAT/RAR Base'), 'exFAT');
+  assert.equal(one('binary', 'RAR/exFAT Base'), 'exFAT');
+  // The entry's own format is not overruled by the label.
+  assert.equal(one('exfat', 'Fpkg - Host'), 'exFAT');
+  // No format word, or one inside a longer word, a file name or a host name: nothing.
+  assert.equal(one('binary', 'USA 12.xx Base - Host'), null);
+  assert.equal(one('binary', 'Pkgs - Host'), null);
+  assert.equal(one('binary', 'base.rar - Host'), null);
+  assert.equal(one('binary', 'USA Base - pkg-host'), null);
+  assert.equal(one('binary', 'USA Base - host-zip part 2'), null);
+  assert.equal(one('binary', ''), null);
+});
+
 test('parseOverdriveReleases: many entries differing only by host or part collapse to one', () => {
   const list = [{format: 'exfat', version: '', category: 'game', label: '', url: 'https://h0/x', browserUrl: 'https://h0/b', filename: 'P.exfat'}];
   const hosts = ['Gofile', '1fichier', 'Akirabox', 'Vikingfile', 'Buzzheavier'];

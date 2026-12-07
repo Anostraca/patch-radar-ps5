@@ -959,11 +959,16 @@ test('formatKeys: the formats of a store entry as filter values', () => {
   for (const odd of [null, undefined, 7, 'x']) assert.deepEqual(formatKeys(odd), [], String(odd));
 });
 
-test('formatOptions: ANY, then the formats newer versions are listed in, in a fixed order', () => {
+test('formatOptions: ANY, then every format a store entry states, in a fixed order', () => {
   assert.equal(ANY_FORMAT, 'ANY');
-  assert.deepEqual(formatOptions(FORMAT_GAMES), ['ANY', 'PKG', 'EXFAT', 'FFPFSC', 'FFPKG', 'OTHER']);
-  // Not from entries that are not newer (Folder, Archive), nor from official sources.
-  assert.deepEqual(formatOptions(FORMAT_GAMES.slice(3, 5)), ['ANY']);
+  assert.deepEqual(formatOptions(FORMAT_GAMES), ['ANY', 'PKG', 'EXFAT', 'FFPFSC', 'ARCHIVE', 'FFPKG', 'FOLDER', 'OTHER']);
+  // Also from entries that are not newer (Archive at the installed version), not from official sources.
+  assert.deepEqual(formatOptions(FORMAT_GAMES.slice(3, 5)), ['ANY', 'ARCHIVE']);
+  assert.deepEqual(formatOptions([FORMAT_GAMES[4]]), ['ANY'], 'an official patch is no store entry');
+  assert.deepEqual(formatOptions([game({lines: [store('s', [entry({version: '01.030.000', formats: ['Folder']})])]})]), ['ANY', 'FOLDER'],
+    'a format no game has a newer version in');
+  assert.deepEqual(formatOptions([game({lines: [store('s', [entry({version: '01.041.000', formats: []})])]})]), ['ANY', 'OTHER'],
+    'an entry without a format, not newer');
   assert.deepEqual(formatOptions([FORMAT_GAMES[1]]), ['ANY', 'EXFAT']);
   assert.deepEqual(formatOptions([FORMAT_GAMES[2]]), ['ANY', 'OTHER'], 'only entries without a format');
   // The others by name, after the three usual ones; OTHER last.
@@ -974,15 +979,29 @@ test('formatOptions: ANY, then the formats newer versions are listed in, in a fi
   }
 });
 
-test('matchesFormat: a store lists a newer version in that format', () => {
+test('matchesFormat: a store entry states that format, at any version; newerOnly: a newer version in it', () => {
   const [both, exfat, none, current, officialOnly] = FORMAT_GAMES;
   for (const each of FORMAT_GAMES) assert.equal(matchesFormat(each, 'ANY'), true, each.name);
+  for (const each of FORMAT_GAMES) assert.equal(matchesFormat(each, 'ANY', true), true, each.name);
   assert.deepEqual(FORMAT_GAMES.map(each => matchesFormat(each, 'PKG')), [true, false, false, false, false, false]);
   assert.deepEqual(FORMAT_GAMES.map(each => matchesFormat(each, 'EXFAT')), [true, true, false, false, false, true]);
   assert.deepEqual(FORMAT_GAMES.map(each => matchesFormat(each, 'OTHER')), [false, false, true, false, false, false]);
-  assert.equal(matchesFormat(both, 'FOLDER'), false, 'listed, but not newer');
-  assert.equal(matchesFormat(current, 'ARCHIVE'), false);
+  assert.equal(matchesFormat(both, 'FOLDER'), true, 'listed, but not newer');
+  assert.equal(matchesFormat(both, 'FOLDER', true), false);
+  assert.equal(matchesFormat(current, 'ARCHIVE'), true, 'listed at the installed version');
+  assert.equal(matchesFormat(current, 'ARCHIVE', true), false);
+  assert.equal(matchesFormat(both, 'EXFAT', true), true);
+  assert.equal(matchesFormat(exfat, 'PKG', true), false);
   assert.equal(matchesFormat(officialOnly, 'PKG'), false, 'an official patch is no store entry');
+  assert.equal(matchesFormat(officialOnly, 'PKG', true), false);
+  // Listed in PKG only at the installed version, newer only in exFAT.
+  const installedPkg = game({lines: [store('s', [entry({version: '01.041.000', formats: ['PKG']}), newer('01.050.000', ['exFAT'])])]});
+  assert.equal(matchesFormat(installedPkg, 'PKG'), true);
+  assert.equal(matchesFormat(installedPkg, 'PKG', true), false);
+  assert.equal(newestInFormat(installedPkg, 'PKG'), null, 'no newer version in PKG: nothing to show as one');
+  // An entry without a format, not newer: OTHER.
+  assert.equal(matchesFormat(game({lines: [store('s', [entry({formats: null})])]}), 'OTHER'), true);
+  assert.equal(matchesFormat(game({lines: [store('s', [entry({formats: null})])]}), 'OTHER', true), false);
   assert.equal(matchesFormat(exfat, 'exfat'), false, 'values are the ones formatOptions gives');
   // A newer version that needs a newer firmware still counts.
   const needs = game({lines: [store('s', [newer('01.050.000', ['PKG'], {needsFirmware: '14.00'})])]});
@@ -1031,8 +1050,52 @@ test('buildRows: the format filter and the tab both hold', () => {
   assert.deepEqual(ids(buildRows(FORMAT_GAMES, 'hidden', hidden, 'EXFAT')), ['PPSA00006']);
   assert.deepEqual(ids(buildRows(FORMAT_GAMES, 'hidden', hidden, 'PKG')), []);
   assert.deepEqual(ids(buildRows(FORMAT_GAMES, 'all', [], 'FFPKG')), ['PPSA00006']);
+  // Listed only at the installed version: under its format all the same, but not as an update.
+  assert.deepEqual(ids(buildRows(FORMAT_GAMES, 'all', hidden, 'ARCHIVE')), ['PPSA00004']);
+  assert.deepEqual(ids(buildRows(FORMAT_GAMES, 'current', hidden, 'ARCHIVE')), ['PPSA00004']);
+  assert.deepEqual(ids(buildRows(FORMAT_GAMES, 'all', hidden, 'FOLDER')), ['PPSA00001']);
+  assert.deepEqual(ids(buildRows(FORMAT_GAMES, 'updates', hidden, 'FOLDER')), [], 'listed in FOLDER, but not newer there');
   // A format nothing is listed in: no rows.
-  assert.deepEqual(ids(buildRows(FORMAT_GAMES, 'all', hidden, 'ARCHIVE')), []);
+  assert.deepEqual(ids(buildRows(FORMAT_GAMES, 'all', hidden, 'NOPE')), []);
+});
+
+test('buildRows: UPDATES with a format means a newer version in that format; the other tabs, listed in it', () => {
+  // Newer in exFAT only; listed in PKG at the installed version.
+  const elsewhere = game({titleId: 'PPSA00011', name: 'Newer elsewhere', status: 'update-listed', bestStoreVersion: '01.050.000', lines: [
+    store('blackbox', [entry({version: '01.041.000', formats: ['PKG']})]),
+    store('overdrive', [newer('01.050.000', ['exFAT'])]),
+  ]});
+  // Newer in PKG.
+  const inPkg = game({titleId: 'PPSA00012', name: 'Newer in pkg', status: 'update-listed', bestStoreVersion: '01.050.000', lines: [
+    store('blackbox', [newer('01.050.000', ['PKG'])]),
+  ]});
+  // No store entries at all, whatever its status.
+  const bare = game({titleId: 'PPSA00013', name: 'No store', status: 'official-not-listed', latestOfficial: '01.060.000', lines: [
+    official([newer('01.060.000', ['PKG'])]),
+  ]});
+  const empty = game({titleId: 'PPSA00014', name: 'Nothing', status: 'unknown', lines: []});
+  const games = [elsewhere, inPkg, bare, empty];
+  assert.deepEqual(ids(buildRows(games, 'all', [], 'PKG')), ['PPSA00011', 'PPSA00012']);
+  assert.deepEqual(ids(buildRows(games, 'updates', [], 'PKG')), ['PPSA00012']);
+  assert.deepEqual(ids(buildRows(games, 'updates', [], 'EXFAT')), ['PPSA00011']);
+  assert.deepEqual(ids(buildRows(games, 'updates', [], 'ANY')), ['PPSA00011', 'PPSA00012', 'PPSA00013']);
+  // A game without store entries is under no format, in no tab.
+  for (const format of formatOptions(games).slice(1)) {
+    for (const filter of ['all', 'updates', 'needsfw', 'current', 'unknown']) {
+      assert.ok(!ids(buildRows(games, filter, [], format)).some(id => id === 'PPSA00013' || id === 'PPSA00014'), `${filter} ${format}`);
+    }
+    assert.deepEqual(ids(buildRows(games, 'hidden', ['PPSA00013', 'PPSA00014'], format)), [], format);
+  }
+  // Hidden games: out of every tab but their own; there a format means listed in it.
+  assert.deepEqual(ids(buildRows(games, 'all', ['PPSA00011'], 'PKG')), ['PPSA00012']);
+  assert.deepEqual(ids(buildRows(games, 'updates', ['PPSA00012'], 'PKG')), []);
+  assert.deepEqual(ids(buildRows(games, 'hidden', ['PPSA00011'], 'PKG')), ['PPSA00011']);
+  assert.deepEqual(ids(buildRows(games, 'hidden', ['PPSA00011'], 'EXFAT')), ['PPSA00011']);
+  // The row: the newer version in the format when there is one, else as under ANY (no arrow to a version that is not newer).
+  assert.equal(parts(rowStatus(inPkg, newestInFormat(inPkg, 'PKG'))), '1.041:dim →:dim 1.050:update');
+  assert.equal(parts(rowStatus(elsewhere, newestInFormat(elsewhere, 'PKG'))), parts(rowStatus(elsewhere)));
+  const current = game({status: 'up-to-date', lines: [store('s', [entry({version: '01.041.000', formats: ['PKG']})])]});
+  assert.equal(parts(rowStatus(current, newestInFormat(current, 'PKG'))), 'up to date:dim');
 });
 
 test('stepFormat walks the format values and stops at both ends', () => {
@@ -1050,7 +1113,7 @@ test('stepFormat walks the format values and stops at both ends', () => {
   for (const odd of [null, undefined, [], 'x']) assert.equal(stepFormat(odd, 'PKG', 1), 'ANY', String(odd));
 });
 
-test('formatOptions: the chosen format stays among the values when no newer version is listed in it any more', () => {
+test('formatOptions: the chosen format stays among the values when nothing is listed in it any more', () => {
   assert.deepEqual(formatOptions([FORMAT_GAMES[1]], 'FFPFSC'), ['ANY', 'EXFAT', 'FFPFSC']);
   assert.deepEqual(formatOptions([FORMAT_GAMES[1]], 'PKG'), ['ANY', 'PKG', 'EXFAT'], 'in its usual place');
   assert.deepEqual(formatOptions([], 'OTHER'), ['ANY', 'OTHER']);

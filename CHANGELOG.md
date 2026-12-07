@@ -18,7 +18,9 @@ First public release.
   and only when the post date is close to that version's date.
 - Filters: All, Updates, Needs FW, Up to date, Unknown, Hidden. Hide or show a game with L2.
 - Format filter, a row of choices under the status tabs, stepped with the d-pad's Left and
-  Right: `ANY`, or only games with a newer version listed in one format (PKG, EXFAT, FFPFSC, ...).
+  Right: `ANY`, or only games listed in one format (PKG, EXFAT, FFPFSC, ...); under Updates,
+  only games with a newer version in that format. An `overdrive` entry that names no format
+  takes a format word from its label when there is one.
 - `CHANGELOG` block per game: the notes of the newer official versions as short lines, newest
   version first, each under a small line with its version, date and source.
 - Sources screen with each source's state, last success and last error; Cross switches a

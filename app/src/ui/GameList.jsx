@@ -63,7 +63,8 @@ const GameRow = memo(function GameRow({game, format, onFocusTitle}) {
  * @param {{rows: object[], format: string, emptyText: string, emptyButton?: string | null,
  *   onFocusTitle: (titleId: string | null) => void}} props
  *   `rows` are GameViews in display order; `onFocusTitle` must be stable. `format` is the format
- *   filter's value: with one chosen a row shows the newest version in that format. `emptyButton`: the
+ *   filter's value: with one chosen a row shows the newest newer version in that format, and looks as
+ *   under ANY when no store lists one. `emptyButton`: the
  *   button that hides the selected game, named after `emptyText` when the list of hidden games is empty.
  */
 export const GameList = memo(function GameList({rows, format, emptyText, emptyButton = null, onFocusTitle}) {

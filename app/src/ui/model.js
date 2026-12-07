@@ -68,53 +68,62 @@ export function formatKeys(entry) {
   return keys.length > 0 ? keys : [OTHER_FORMAT];
 }
 
-// Per game view: format -> the newest version a store lists in it that is newer than the installed
-// one ('' when none of them is readable). A view object stands for one state of a game's data (see
-// createGameCache), so the answer is worked out once and kept with it.
-const newerByFormat = new WeakMap();
+// Per game view: {listed, newer}. `listed` holds every format a store entry states (newer than the
+// installed version or not); `newer` maps a format to the newest version a store lists in it that
+// is newer than the installed one ('' when none of them is readable). A view object stands for one
+// state of a game's data (see createGameCache), so the answer is worked out once and kept with it.
+const formatsByGame = new WeakMap();
 
 function formatIndex(game) {
-  let index = newerByFormat.get(game);
+  let index = formatsByGame.get(game);
   if (index) return index;
-  index = new Map();
+  index = {listed: new Set(), newer: new Map()};
   for (const line of list(game.lines)) {
     if (line === null || typeof line !== 'object' || line.kind !== 'store') continue;
     for (const entry of list(line.entries)) {
+      if (entry === null || typeof entry !== 'object') continue;
+      const keys = formatKeys(entry);
+      for (const key of keys) index.listed.add(key);
       // `newer` is the status' own verdict: the same rule, short store versions settled.
-      if (entry === null || typeof entry !== 'object' || entry.newer !== true) continue;
+      if (entry.newer !== true) continue;
       const version = parseVersion(entry.version) !== null ? entry.version : '';
-      for (const key of formatKeys(entry)) {
-        const best = index.get(key);
-        if (best === undefined || (version !== '' && (best === '' || compareVersions(version, best) > 0))) index.set(key, version);
+      for (const key of keys) {
+        const best = index.newer.get(key);
+        if (best === undefined || (version !== '' && (best === '' || compareVersions(version, best) > 0))) index.newer.set(key, version);
       }
     }
   }
-  newerByFormat.set(game, index);
+  formatsByGame.set(game, index);
   return index;
 }
 
 const formatChosen = format => typeof format === 'string' && format !== ANY_FORMAT;
 
 /**
- * The values of the format filter for these games: ANY, then every format in which a store lists
- * a version newer than the installed one: PKG, EXFAT, FFPFSC, the others by name, and OTHER when
- * a newer entry states no format. `keep`, the format that is chosen, is among them also when
- * nothing is listed in it any more, so that the screen shows what the list is filtered by.
+ * The values of the format filter for these games: ANY, then every format a store entry states,
+ * newer than the installed version or not: PKG, EXFAT, FFPFSC, the others by name, and OTHER when
+ * an entry states no format. `keep`, the format that is chosen, is among them also when nothing
+ * is listed in it any more, so that the screen shows what the list is filtered by.
  */
 export function formatOptions(games, keep = ANY_FORMAT) {
   const found = new Set(formatChosen(keep) ? [keep] : []);
   for (const game of list(games)) {
     if (!isGame(game)) continue;
-    for (const key of formatIndex(game).keys()) found.add(key);
+    for (const key of formatIndex(game).listed) found.add(key);
   }
   const named = [...found].filter(key => key !== OTHER_FORMAT && !FORMAT_ORDER.includes(key)).sort();
   return [ANY_FORMAT, ...FORMAT_ORDER.filter(key => found.has(key)), ...named, ...(found.has(OTHER_FORMAT) ? [OTHER_FORMAT] : [])];
 }
 
-/** Whether a store lists a version newer than the installed one in `format`; ANY (or no format) fits every game. */
-export function matchesFormat(game, format) {
+/**
+ * Whether a store entry of the game states `format`, at any version; with `newerOnly`, whether a
+ * store lists a version newer than the installed one in it. ANY (or no format) fits every game.
+ */
+export function matchesFormat(game, format, newerOnly = false) {
   if (!formatChosen(format)) return true;
-  return game !== null && typeof game === 'object' && formatIndex(game).has(format);
+  if (game === null || typeof game !== 'object') return false;
+  const index = formatIndex(game);
+  return newerOnly ? index.newer.has(format) : index.listed.has(format);
 }
 
 /**
@@ -123,7 +132,7 @@ export function matchesFormat(game, format) {
  */
 export function newestInFormat(game, format) {
   if (!formatChosen(format) || game === null || typeof game !== 'object') return null;
-  return formatIndex(game).get(format) || null;
+  return formatIndex(game).newer.get(format) || null;
 }
 
 /** The format `step` values away (-1 or 1); no further than the first and the last. From a value that is not offered: on from ANY. */
@@ -184,12 +193,13 @@ export function isDpadStep(action, pad) {
 /**
  * The rows of the game list: by status, then by name (case ignored), then by title ID. The
  * `hidden` filter shows only hidden games; every other filter leaves them out. With a `format`
- * other than ANY a game is also left out unless a store lists a newer version in it. Returns a new array.
+ * other than ANY a game is also left out unless a store entry states that format; under `updates`,
+ * unless a store lists a newer version in it. Returns a new array.
  */
 export function buildRows(games, filter, hidden, format = ANY_FORMAT) {
   const hiddenIds = new Set(list(hidden));
   const rows = list(games).filter(game => {
-    if (!isGame(game) || !matchesFormat(game, format)) return false;
+    if (!isGame(game) || !matchesFormat(game, format, filter === 'updates')) return false;
     if (filter === 'hidden') return hiddenIds.has(game.titleId);
     return !hiddenIds.has(game.titleId) && passes(game, filter);
   });

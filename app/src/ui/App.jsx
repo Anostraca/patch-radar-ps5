@@ -132,7 +132,7 @@ function Chip({label, active}) {
   );
 }
 
-// The format filter, a slim row under the status tabs: `ANY` and the formats newer versions are
+// The format filter, a slim row under the status tabs: `ANY` and the formats store entries are
 // listed in, the chosen one marked like the active tab. The directional pad's left and right step
 // through them and stop at the ends. The row is there also when ANY is all there is; values that
 // do not fit are counted at the side they are on (see formatWindow).
@@ -612,7 +612,8 @@ export function App() {
   const now = Date.now();
   const notice = phase === 'starting' ? 'Reading installed games...'
     : phase !== 'ready' ? clip(displayName(session.message), MESSAGE_BYTES) : null;
-  const emptyText = format !== ANY_FORMAT ? `No games with a newer ${format} version.`
+  const emptyText = format !== ANY_FORMAT
+    ? (filter === 'updates' ? `No games with a newer ${format} version.` : `No games listed in ${format} in this filter.`)
     : filter === 'hidden' ? 'No hidden games.' : 'No games in this filter.';
 
   return (

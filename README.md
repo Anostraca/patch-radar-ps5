@@ -27,10 +27,11 @@ downloads, installs or links to any game content.
 - Filters (All, Updates, Needs FW, Up to date, Unknown, Hidden), hide/show per game, and a
   Sources screen with each source's state, last success and last error, where sources and the
   menu music are switched on or off (the list scrolls when it has more than ten sources).
-- A format filter, a row of choices under the status tabs: `ANY`, or only games for which a
-  community list names a newer version in that format (PKG, EXFAT, FFPFSC, ..., and `OTHER`
-  for entries without a format). `superpsx` states no format, so its versions count only
-  under `ANY` and `OTHER`.
+- A format filter, a row of choices under the status tabs: `ANY`, or only games that a
+  community list names in that format, at any version (PKG, EXFAT, FFPFSC, ..., and `OTHER`
+  for entries without a format). Under the Updates tab it means a newer version in that
+  format. A row shows the newest newer version in the chosen format, or else what it shows
+  under `ANY`. `superpsx` states no format, so its versions count only under `ANY` and `OTHER`.
 - Controller button pictures in the hints, a progress bar while a refresh runs, the console's
   firmware with the local date and time under it (time zone read at start and again whenever
   the installed games are read again), and a question before the app exits.
@@ -82,7 +83,7 @@ ShadowMountPlus copies the tile art only when it first registers a title. To uni
 |---|---|
 | Up / Down | Move through the game list |
 | L1 / R1 | Previous / next status filter (the tabs) |
-| D-pad Left / Right | Format filter (the row under the tabs): `ANY`, or only games with a newer version listed in that format (PKG, EXFAT, FFPFSC, ...); stops at the first and the last choice; combines with the status tab, not kept between starts |
+| D-pad Left / Right | Format filter (the row under the tabs): `ANY`, or only games listed in that format (PKG, EXFAT, FFPFSC, ...; under Updates: with a newer version in it); stops at the first and the last choice; combines with the status tab, not kept between starts |
 | Triangle | Refresh all games now: the installed games and their versions are read again first, then the sources are asked |
 | Square | Refresh the selected game now: its installed version is read again first |
 | L2 | Hide or show the selected game |
