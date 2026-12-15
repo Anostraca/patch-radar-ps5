@@ -143,8 +143,8 @@ The two patch-history sources read a title's public patch-history page the way a
 including the short-lived page key the site embeds for its own patch-list request, and then
 send that one request. The key is used once, in memory, and is never stored or logged. There
 are no accounts, logins, user credentials or cookies, no bot-protection or challenge
-circumvention, and no browser impersonation: requests identify as the framework's own HTTP
-client.
+circumvention, and no browser impersonation: requests carry the app's own name,
+`PatchRadar/<version>` (for example `PatchRadar/01.000.001`).
 
 Every source can be switched off with Cross on the Sources screen, or by setting
 `"enabled": false` in `/data/patch-radar/sources.json` (created with the defaults on first run)
@@ -205,7 +205,7 @@ The toolchain lives outside the project, in `$PATCH_RADAR_TOOLCHAIN` (default
 `$HOME/.cache/patch-radar`). `setup-toolchain.sh` checks out
 [PS5 React](https://github.com/half144/ps5-react) at commit
 `7ebb91f44707f7d5e5728bdc7e5bb0f177021e3b`, fetches two framework dependencies whose original
-URLs are gone from a mirror, and applies six local patches to the framework:
+URLs are gone from a mirror, and applies seven local patches to the framework:
 
 1. **Data root**: the framework's cache and log go to `/data/patch-radar`.
 2. **Firmware detection**: the console's own firmware version is reported.
@@ -215,9 +215,11 @@ URLs are gone from a mirror, and applies six local patches to the framework:
 6. **UTC offset** (v2): the console's local time offset from UTC, for the header clock, read
    through a direct import of `sceKernelConvertUtcToLocaltime` with the C library's local time
    as a second witness (the framework's optional-symbol lookup found nothing on firmware 13.60).
+7. **Client name**: every request names the app, `PatchRadar/<version>` (the version in
+   `app/app.json`), instead of the framework's default name.
 
 `build.sh` refuses to build when any patch is missing. The setup script is safe to run again.
-Patches 2 to 6 are recognised by marker comments that keep the project's earlier name
+Patches 2 to 7 are recognised by marker comments that keep the project's earlier name
 (`updates-helper: ...`), so checkouts patched before the rename are not patched twice.
 
 The development helpers `scripts/deploy.sh` and `scripts/console-read.sh` talk to the console

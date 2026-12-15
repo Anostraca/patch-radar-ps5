@@ -49,7 +49,7 @@ export const PACE_MS = 1000;
 const MAX_BYTES = 524288; // listing pages are about 90 KB, game pages about 100 KB
 // Where the games of a platform are listed. An installed PS4 title is only ever compared with
 // the PS4 listing, a PS5 title with the PS5 listing.
-const CATEGORIES = {ps5: '/category/ps5/ps5-games/', ps4: '/category/ps4/ps4-games-free/'};
+const CATEGORIES = {ps5: '/category/ps5/ps5-games-latest/', ps4: '/category/ps4/ps4-games-free/'};
 const PLATFORMS = ['ps5', 'ps4'];
 const FULL_CAP = 250; // listing pages per platform in one run, whatever the pagination says
 const NEWS_CAP = 15; // listing pages per platform when only looking for what changed

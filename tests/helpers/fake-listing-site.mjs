@@ -5,7 +5,7 @@
 // follow point at example.invalid.
 
 export const SITE = 'https://games.example.invalid';
-export const CATEGORY = {ps5: '/category/ps5/ps5-games/', ps4: '/category/ps4/ps4-games-free/'};
+export const CATEGORY = {ps5: '/category/ps5/ps5-games-latest/', ps4: '/category/ps4/ps4-games-free/'};
 export const PER_PAGE = 20;
 
 const escapeHtml = text => String(text).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/’/g, '&#8217;');

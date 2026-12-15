@@ -50,9 +50,17 @@ utc_unpatched() {
   for f in "${UTC_PATCHED[@]}"; do grep -qF 'updates-helper: utc offset v2' "$f" 2>/dev/null || return 0; done
   return 1
 }
+# The framework source that setup-toolchain.sh patches so that every request names the app,
+# PatchRadar/<version of app/app.json>. A checkout patched for another version counts as unpatched
+# and is patched again by the setup.
+CLIENT_PATCHED=$R/native/shared/network.cpp
+APP_VERSION=$(node -e 'process.stdout.write(String(JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).version))' "$ROOT/app/app.json" 2>/dev/null || true)
+client_unpatched() {
+  ! grep -qF "set(CURLOPT_USERAGENT, \"PatchRadar/$APP_VERSION\"); // updates-helper: client name." "$CLIENT_PATCHED" 2>/dev/null
+}
 
 # Setup check: a missing checkout or venv, or a checkout without one of the patches, is prepared first.
-if [ ! -d "$R" ] || [ ! -x "$R/.venv/bin/python3" ] || unpatched || firmware_unpatched || pool_unpatched || stats_unpatched || loop_unpatched || utc_unpatched; then
+if [ ! -d "$R" ] || [ ! -x "$R/.venv/bin/python3" ] || unpatched || firmware_unpatched || pool_unpatched || stats_unpatched || loop_unpatched || utc_unpatched || client_unpatched; then
   "$HERE/setup-toolchain.sh"
 fi
 if unpatched; then
@@ -83,6 +91,11 @@ fi
 if utc_unpatched; then
   echo "build: ${UTC_PATCHED[*]} lack the utc-offset patch (v2) after setup-toolchain.sh;" >&2
   echo "build: the header clock would never show, so nothing was built" >&2
+  exit 1
+fi
+if client_unpatched; then
+  echo "build: $CLIENT_PATCHED lacks the client-name patch for PatchRadar/$APP_VERSION after setup-toolchain.sh;" >&2
+  echo "build: the title would not say its own name to the sites, so nothing was built" >&2
   exit 1
 fi
 

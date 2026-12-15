@@ -1,5 +1,13 @@
 # Changelog
 
+## 01.000.001
+
+- The `dlpsgame` source works again: the app now tells the sites it asks its own name,
+  `PatchRadar/<version>` (this release: `PatchRadar/01.000.001`), instead of the framework's
+  default name, which that site refuses.
+- The `superpsx` source works again: the site moved its PS5 listing to a new address.
+- The release zip no longer carries four framework helper files the app never opens.
+
 ## 01.000.000
 
 First public release.

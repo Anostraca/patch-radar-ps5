@@ -1185,6 +1185,50 @@ PERL
   loop_patched || die "sound-loop patch: ${LOOP_FILES[*]} in $R are still not at v2"
 fi
 
+# --- client-name patch: every request names the app, PatchRadar/<version> ---------------------
+# The framework sends "PS5React/0.1" as the User-Agent of every request, and some sites refuse that
+# name. The version comes from app/app.json, so a version bump patches the line again: a line that
+# carries the marker with another version is rewritten. A header set from JavaScript is not used
+# instead because any custom header turns redirect following off in the framework. The one
+# User-Agent line must be there exactly once, as the framework's or as patched here, or the file is
+# left as it was.
+CLIENT_FILE=$R/native/shared/network.cpp
+CLIENT_MARKER='updates-helper: client name'
+APP_JSON=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/app/app.json
+APP_VERSION=$(node -e 'process.stdout.write(String(JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).version))' "$APP_JSON") \
+  || die "client-name patch: cannot read the version from $APP_JSON"
+[[ $APP_VERSION =~ ^[0-9]{2}\.[0-9]{3}\.[0-9]{3}$ ]] \
+  || die "client-name patch: the version in $APP_JSON is not of the form 01.000.000: $APP_VERSION"
+CLIENT_NAME=PatchRadar/$APP_VERSION
+if ! grep -qF "set(CURLOPT_USERAGENT, \"$CLIENT_NAME\"); // $CLIENT_MARKER." "$CLIENT_FILE" 2>/dev/null; then
+  [ -f "$CLIENT_FILE" ] || die "client-name patch: $CLIENT_FILE is missing (framework changed)"
+  perl - "$CLIENT_FILE" "$CLIENT_NAME" "$CLIENT_MARKER" <<'PERL' || die "client-name patch: the framework's User-Agent line (set(CURLOPT_USERAGENT, \"PS5React/0.1\");) was not found exactly once in $CLIENT_FILE (framework changed); the file was left as it was"
+my ($file, $name, $marker) = @ARGV;
+local $/;
+open(my $in, '<', $file) or die "cannot read $file\n";
+my $source = <$in>;
+close $in;
+
+my @found;
+while ($source =~ /^([ \t]*)set\(CURLOPT_USERAGENT, "([^"\n]*)"\);([^\n]*)$/mg) {
+  push @found, [$-[0], $+[0] - $-[0], $1, $2, $3];
+}
+exit 3 if @found != 1;
+my ($at, $length, $indent, $old, $rest) = @{$found[0]};
+# Only the framework's own line, or one this patch wrote before (any version).
+exit 3 unless $old eq 'PS5React/0.1' || index($rest, $marker) >= 0;
+my $line = qq{${indent}set(CURLOPT_USERAGENT, "$name"); // $marker. The app's own name, from app/app.json.};
+exit 0 if substr($source, $at, $length) eq $line;
+substr($source, $at, $length) = $line;
+open(my $out, '>', "$file.patching") or die "cannot write $file.patching\n";
+print $out $source;
+close $out or die "cannot write $file.patching\n";
+rename("$file.patching", $file) or die "cannot replace $file\n";
+PERL
+  grep -qF "set(CURLOPT_USERAGENT, \"$CLIENT_NAME\"); // $CLIENT_MARKER." "$CLIENT_FILE" \
+    || die "client-name patch: $CLIENT_FILE does not name $CLIENT_NAME after patching"
+fi
+
 # --- Python venv (3.12, from mise) ----------------------------------------------------
 if [ ! -x "$R/.venv/bin/python3" ]; then
   PY=""

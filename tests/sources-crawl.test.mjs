@@ -164,7 +164,7 @@ test('listing page: an entry is skipped unless it links to a post page of this v
     card(4, `${SITE}/?s=some+game`),
     card(5, `${SITE}/search/some-game/`),
     card(6, `${SITE}/good-one/?rest_route=/wp/v2/posts`),
-    card(7, `${SITE}/category/ps5/ps5-games/`),
+    card(7, `${SITE}/category/ps5/ps5-games-latest/`),
     card(8, `${SITE}/two/segments/`),
     card(9, `${SITE}/wp-login.php`),
     card(10, 'magnet:?xt=urn:btih:0000000000000000000000000000000000000000'),
@@ -794,7 +794,7 @@ test('redirects are never followed: a game page that redirects is gone, whatever
 
 test('redirects are never followed: a listing that redirects ends the run for the source', async () => {
   const lib = library();
-  for (const [where, target] of [[page('ps5', 1), 'https://elsewhere.example.invalid/category/ps5/ps5-games/'], [page('ps5', 2), `${SITE}/?s=ps5`], [page('ps4', 2), `${SITE}/wp-json/wp/v2/posts`]]) {
+  for (const [where, target] of [[page('ps5', 1), 'https://elsewhere.example.invalid/category/ps5/ps5-games-latest/'], [page('ps5', 2), `${SITE}/?s=ps5`], [page('ps4', 2), `${SITE}/wp-json/wp/v2/posts`]]) {
     const env = world({ps5: lib.ps5, ps4: lib.ps4});
     env.site.answers = (url, path) => (path === where ? {status: 302, headers: {location: target}, body: ''} : undefined);
     const result = await env.run();
@@ -813,15 +813,15 @@ test('the fake native layer follows a redirect unless told not to, as the consol
   const bait = post('ps5', 'Lantern Keepers', {tid: 'PPSA11111', update: 'v09.999.000'});
   const elsewhere = 'https://elsewhere.example.invalid';
   const answers = (url, path) => {
-    if (path === page('ps5', 1)) return {status: 301, headers: {location: `${elsewhere}/category/ps5/ps5-games/`}, body: ''};
-    if (url === `${elsewhere}/category/ps5/ps5-games/`) return html(listingHtml('ps5', [bait], 1, 1, elsewhere));
+    if (path === page('ps5', 1)) return {status: 301, headers: {location: `${elsewhere}/category/ps5/ps5-games-latest/`}, body: ''};
+    if (url === `${elsewhere}/category/ps5/ps5-games-latest/`) return html(listingHtml('ps5', [bait], 1, 1, elsewhere));
     if (url === `${elsewhere}/${bait.slug}/`) return html(postHtml(bait));
     return undefined;
   };
 
   // The helper on its own: without the option the other host is asked.
   const site = fakeSite({ps5: lib.ps5, ps4: lib.ps4, answers});
-  assert.equal(nativeAnswer(site.respond, SITE + page('ps5', 1), {headers: {}}).url, `${elsewhere}/category/ps5/ps5-games/`);
+  assert.equal(nativeAnswer(site.respond, SITE + page('ps5', 1), {headers: {}}).url, `${elsewhere}/category/ps5/ps5-games-latest/`);
   assert.equal(site.closed().length, 1);
   assert.equal(nativeAnswer(site.respond, SITE + page('ps5', 1), {headers: {}, followRedirects: false}).status, 301);
   assert.equal(site.closed().length, 1);
@@ -850,7 +850,7 @@ test('the fake native layer follows a redirect unless told not to, as the consol
 test('a source address with a path, a query or another scheme: nothing is asked, the source failed for the run, what is stored stays', async () => {
   const lib = library();
   const stored = {checkedAt: T0 - 48 * HOUR, okAt: T0 - 48 * HOUR, releases: [{version: 'v01.004.000', format: null, region: 'EUR', note: null, size: '42 GB'}], path: `/${lib.p5.lantern.slug}/`};
-  for (const url of [`${SITE}/category/ps5/ps5-games/`, `${SITE}/?s=x`, SITE.replace('https:', 'http:'), `https://user:secret@${HOST}`]) {
+  for (const url of [`${SITE}/category/ps5/ps5-games-latest/`, `${SITE}/?s=x`, SITE.replace('https:', 'http:'), `https://user:secret@${HOST}`]) {
     const state = {...emptyState(), titles: {PPSA11111: {superpsx: stored}}};
     const env = world({ps5: lib.ps5, ps4: lib.ps4, sources: [{...CRAWL, url}], state});
     const result = await env.run();
