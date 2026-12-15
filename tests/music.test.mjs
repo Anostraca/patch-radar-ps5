@@ -234,3 +234,149 @@ test('the default timers are the global ones', () => {
     [globalThis.setTimeout, globalThis.clearTimeout] = saved;
   }
 });
+
+// ---- rotation ------------------------------------------------------------------------------------
+
+const TRACKS = [{clip: 'a.loop', seconds: 30}, {clip: 'b.loop', seconds: 60}, {clip: 'c.loop', seconds: 40}];
+const loopsOf = sound => sound.calls.filter(call => call[0] === 'loop').map(call => call[1]);
+const onlyTimer = timers => [...timers.pending.values()][0];
+
+test('rotation starts on a random track, plays whole loops of it, then goes round all tracks', () => {
+  const timers = fakeTimers();
+  const sound = fakeSound();
+  const player = makePlayer({sound, tracks: TRACKS, volume: 0.3, playSeconds: 150, random: () => 0.5, timers});
+  assert.equal(player.start(), true);
+  assert.deepEqual(sound.calls, [['loop', 'b.loop', {volume: 0.3}]]);
+  // 150 s of a 60 s loop rounds to 3 loops; then 40 s x 4, 30 s x 5.
+  assert.equal(onlyTimer(timers).ms, 180000);
+  timers.fire();
+  assert.equal(onlyTimer(timers).ms, 160000);
+  timers.fire();
+  assert.equal(onlyTimer(timers).ms, 150000);
+  timers.fire();
+  assert.deepEqual(loopsOf(sound), ['b.loop', 'c.loop', 'a.loop', 'b.loop']);
+  // A switch is a Sound.loop call over the playing loop: never a stopLoop in between.
+  assert.ok(sound.calls.every(call => call[0] === 'loop'));
+  assert.equal(player.isPlaying(), true);
+  assert.equal(timers.pending.size, 1);
+  player.stop();
+  assert.equal(timers.pending.size, 0);
+});
+
+test('the first track follows the injected random, and a broken random falls back to the first', () => {
+  const cases = [[() => 0, 'a.loop'], [() => 0.34, 'b.loop'], [() => 0.999, 'c.loop'], [() => 1, 'c.loop'],
+    [() => NaN, 'a.loop'], [() => -3, 'a.loop'], [() => { throw new Error('boom'); }, 'a.loop']];
+  for (const [random, first] of cases) {
+    const sound = fakeSound();
+    const player = makePlayer({sound, tracks: TRACKS, random});
+    player.start();
+    assert.deepEqual(loopsOf(sound), [first], String(random));
+    player.stop();
+  }
+});
+
+test('turning music off clears the switch timer; on again restarts the same track and its timer', () => {
+  const timers = fakeTimers();
+  const sound = fakeSound();
+  const player = makePlayer({sound, tracks: TRACKS, random: () => 0, timers});
+  player.start();
+  timers.fire(); // a -> b
+  assert.equal(timers.pending.size, 1);
+  player.setEnabled(false);
+  assert.equal(timers.pending.size, 0);
+  assert.equal(player.isPlaying(), false);
+  player.setEnabled(true);
+  assert.equal(player.isPlaying(), true);
+  assert.equal(onlyTimer(timers).ms, 180000);
+  assert.deepEqual(sound.calls.map(call => call[0] === 'loop' ? call[1] : call[0]),
+    ['a.loop', 'b.loop', 'stopLoop', 'b.loop']);
+  player.stop();
+  player.stop();
+  assert.equal(timers.pending.size, 0);
+  player.setEnabled(true); // the app no longer asks for music: nothing starts, no timer
+  assert.equal(timers.pending.size, 0);
+});
+
+test('a refused switch keeps the current track playing and is retried a second later', () => {
+  const timers = fakeTimers();
+  const sound = fakeSound({loopResult: [true, false, true]});
+  const player = makePlayer({sound, tracks: TRACKS, random: () => 0, timers});
+  player.start();
+  timers.fire(); // the switch to b is refused
+  assert.equal(player.isPlaying(), true);
+  assert.equal(onlyTimer(timers).ms, 1000);
+  timers.fire(); // retried: b plays
+  assert.deepEqual(loopsOf(sound), ['a.loop', 'b.loop', 'b.loop']);
+  assert.equal(onlyTimer(timers).ms, 180000);
+  assert.ok(sound.calls.every(call => call[0] === 'loop'));
+  // Off during a pending switch retry clears it as well.
+  const other = fakeTimers();
+  const refusing = fakeSound({loopResult: [true, false]});
+  const second = makePlayer({sound: refusing, tracks: TRACKS, random: () => 0, timers: other});
+  second.start();
+  other.fire();
+  assert.equal(other.pending.size, 1);
+  second.setEnabled(false);
+  assert.equal(other.pending.size, 0);
+});
+
+test('a switch refused through every retry leaves the track playing another round', () => {
+  const timers = fakeTimers();
+  const sound = fakeSound({loopResult: [true, false]});
+  const player = makePlayer({sound, tracks: TRACKS, random: () => 0, timers});
+  player.start();
+  timers.fire(); // the switch, refused
+  for (let retry = 0; retry < 8; retry += 1) {
+    assert.equal(onlyTimer(timers).ms, 1000);
+    timers.fire();
+  }
+  assert.equal(player.isPlaying(), true);
+  assert.equal(onlyTimer(timers).ms, 150000); // a plays 5 more loops, then the switch is tried again
+  assert.equal(loopsOf(sound).length, 10);
+  timers.fire();
+  assert.equal(onlyTimer(timers).ms, 1000);
+  player.stop();
+  assert.equal(timers.pending.size, 0);
+  assert.deepEqual(sound.calls.at(-1), ['stopLoop']);
+});
+
+test('a refused first start is retried, then the rotation timer is set', () => {
+  const timers = fakeTimers();
+  const sound = fakeSound({loopResult: [false, true]});
+  const player = makePlayer({sound, tracks: TRACKS, random: () => 0.9, timers});
+  assert.equal(player.start(), false);
+  assert.equal(onlyTimer(timers).ms, 1000);
+  timers.fire();
+  assert.equal(player.isPlaying(), true);
+  assert.deepEqual(loopsOf(sound), ['c.loop', 'c.loop']);
+  assert.equal(onlyTimer(timers).ms, 160000);
+  player.stop();
+});
+
+test('one track (or a single clip) loops on with no rotation timer', () => {
+  for (const options of [{tracks: [{clip: 'solo.loop', seconds: 30}]}, {tracks: [], clip: 'solo.loop'},
+    {clip: 'solo.loop'}]) {
+    const timers = fakeTimers();
+    const sound = fakeSound();
+    const player = makePlayer({sound, timers, random: () => 0.7, ...options});
+    assert.equal(player.start(), true);
+    assert.equal(timers.pending.size, 0);
+    assert.deepEqual(loopsOf(sound), ['solo.loop']);
+    player.stop();
+  }
+});
+
+test('a missing API or throwing timers never throw with rotation', () => {
+  for (const sound of [undefined, null, {}]) {
+    const timers = fakeTimers();
+    const player = makePlayer({sound, tracks: TRACKS, timers});
+    assert.equal(player.start(), false);
+    assert.equal(timers.pending.size, 0);
+    player.stop();
+  }
+  const sound = fakeSound();
+  const player = createMusicPlayer({sound, tracks: TRACKS, random: () => 0,
+    setTimer: () => { throw new Error('no timers'); }, clearTimer: () => { throw new Error('no timers'); }});
+  assert.doesNotThrow(() => { player.start(); player.setEnabled(false); player.setEnabled(true); player.stop(); });
+  assert.deepEqual(sound.calls.map(call => call[0]), ['loop', 'stopLoop', 'loop', 'stopLoop']);
+});

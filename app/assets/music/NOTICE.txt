@@ -1,0 +1,6 @@
+The menu music is original to Patch Radar and under the project's licence (GPL-3.0-or-later).
+scripts/make-music.py synthesizes every track from oscillators and seeded noise (no samples, no
+recordings); the app plays them in rotation:
+  radar-sweep.loop.wav     Radar Sweep, F minor, 150 BPM, 16 bars (25.6 s)
+  glass-meridian.loop.wav  Glass Meridian, D minor, 120 BPM, 24 bars (48 s)
+  cold-relay.loop.wav      Cold Relay, C minor, 100 BPM, 16 bars (38.4 s)

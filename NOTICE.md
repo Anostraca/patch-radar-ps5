@@ -25,7 +25,7 @@ The app shows the same credit on its Sources screen.
 | `app/assets/ChakraPetch-Medium.ttf`, `app/assets/ChakraPetch-SemiBold.ttf` (Chakra Petch font) | SIL Open Font License 1.1, Copyright 2018 The Chakra Petch Project Authors | Licence text: `app/assets/ChakraPetch-LICENSE.txt`. |
 | `app/assets/sounds/*.wav` (interface sounds) | CC BY 4.0, derived from Google's Material Design sound resources, (c) Google | `app/assets/sounds/NOTICE.txt`; sources and changes in the framework's `licenses/material-sounds-NOTICE.txt`. |
 
-The menu music (`app/assets/music/patch-radar-menu.loop.wav`) is original to Patch Radar: `scripts/make-music.py` generates it, and it is under the project's licence (GPL-3.0-or-later).
+The menu music (`app/assets/music/*.loop.wav`, three tracks) is original to Patch Radar: `scripts/make-music.py` generates it, and it is under the project's licence (GPL-3.0-or-later); see `app/assets/music/NOTICE.txt`.
 
 ## Third-party components in a build
 

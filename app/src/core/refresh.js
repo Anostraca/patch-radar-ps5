@@ -5,8 +5,11 @@
 // Node for tests.
 //
 // The jobs of one source are a lane: they run in the planned order, and all lanes run at the same
-// time. A lane has one job under way until its source has answered, and LANE_WIDTH while the last
-// answer was a good one; how many requests really go out at once is the HTTP client's business.
+// time. A lane has one job under way until its source has answered, and while the last answer was a
+// good one as many as the HTTP client lets the source's host have under way: the limits of the
+// adapter's hostClass (see HOST_CLASSES in http.js) when the host is on that class's list, which
+// the host is given for the run, else the ordinary ones. How many requests really go out at once
+// is the HTTP client's business.
 // Only the asking overlaps: every answer is written into the state as it is at that moment, in one
 // step, so no answer overwrites another.
 //
@@ -14,11 +17,13 @@
 // source gets an error text, and the other sources carry on. After a connection failure, or three
 // answers in a row that cannot be read (in the order they come), the source is given up: the jobs
 // it has not started are dropped for the run, and it is left alone until its interval has passed
-// (state.sources[id].gaveUp). An answer over the size limit comes from a host that works, so it
-// counts as one that cannot be read, and so does a request the HTTP client could not start (kind
-// 'busy'). On the first "slow down" answer (status 429 or 503) the job is asked once more, at the
-// slow pace the HTTP client gives the host that answered so; a second one after that gives the
-// source up. The run's result names the hosts slowed down and counts the jobs asked again; it
+// (state.sources[id].gaveUp). The jobs under way then still land, so after its last good answer a
+// source that turns unreadable mid-run is asked up to max(lane width, 3) more times before it is
+// given up: 6 on a cdn host, 3 on an ordinary one (7 and 4 with that last good job). An answer
+// over the size limit comes from a host that works, so it counts as one that cannot be read, and
+// so does a request the HTTP client could not start (kind 'busy'). On the first "slow down" answer
+// (status 429 or 503) the job is asked once more, at the slow pace the HTTP client gives the host
+// that answered so; a second one after that gives the source up. The run's result names the hosts slowed down and counts the jobs asked again; it
 // also says whether the HTTP client fell back to one request at a time (serial) and carries the
 // client's counts of what went over the wire (net), when the client has them.
 //
@@ -53,6 +58,13 @@
 //
 // An error with givesUp (a challenge page, a refusal) gives the source up at once.
 //
+// The jobs of notes sources (adapter kind 'notes') are not part of the progress: onProgress counts
+// the jobs of the other sources only, and onMainDone({at, notesLeft}) is called once, when those
+// are through (when there are none, in a microtask after start() has returned, so isRunning() is
+// already true). The notes lanes go on after that, and their answers land in the state as they
+// come; the run, and with it isRunning(), ends when they are through too. A run that ends before
+// its lanes start (something outside an adapter threw) never calls it.
+//
 // A source that is switched off while the run is under way gets no further job: its lane ends
 // quietly, as if those jobs had never been planned. The lanes of adapters with needsOfficialNewer
 // start when the lanes of the official sources are through; they do not wait for the others.
@@ -61,7 +73,7 @@
 // a title the catalog does not list. A title without an entry was installed later: the catalog is
 // then fetched again at once and in full, because "not modified" would say nothing about it.
 
-import {HttpError, hostOf} from './http.js';
+import {HttpError, hostOf, hostLimits} from './http.js';
 import {SourceFormatError} from './formats.js';
 import {pruneState} from './store.js';
 import {parseVersion, compareParts} from './version.js';
@@ -69,7 +81,6 @@ import {parseVersion, compareParts} from './version.js';
 const MINUTE_MS = 60000;
 const SAVE_EVERY = 10; // finished jobs between two saves, so an interrupted run resumes close to where it stopped
 const MAX_FAILURES_IN_A_ROW = 3;
-const LANE_WIDTH = 2; // jobs of one source under way at once
 const ERROR_TEXT_MAX = 120;
 const LINK_LIKE = /:\/\/|www\./i;
 const BACK_OFF = ['status 429', 'status 503']; // adapter error texts that mean "slow down"
@@ -107,6 +118,9 @@ function applies(adapter, title) {
     return false;
   }
 }
+
+// Notes sources run in the run's tail and are not part of its progress.
+const isNotes = adapter => isObject(adapter) && adapter.kind === 'notes';
 
 // The enabled sources that have an adapter, with that adapter.
 function enabledSources(sources, adapters) {
@@ -204,6 +218,15 @@ export function planJobs(state, sources, adapters, titles, now, {force = false, 
     return 0;
   });
   return catalogJobs.concat(titleJobs.map(job => ({sourceId: job.sourceId, mode: 'title', titleId: job.titleId})));
+}
+
+/** How many of these planned jobs (see planJobs) count towards a run's progress: those of sources that are not notes. */
+export function countMainJobs(jobs, sources, adapters) {
+  const notes = new Set();
+  for (const {source, adapter} of enabledSources(sources, adapters)) {
+    if (isNotes(adapter)) notes.add(source.id);
+  }
+  return list(jobs).filter(job => isObject(job) && !notes.has(job.sourceId)).length;
 }
 
 function messageOf(error) {
@@ -318,7 +341,7 @@ function titleDone(state, source, titleId, result, at, keptError) {
   return withTitleEntry(sourceOk(state, source.id, at, text(health && health.etag), keptError), titleId, source.id, entry);
 }
 
-export function createRefresher({http, adapters, store, now, getTitles, getSources, getState, setState, onProgress}) {
+export function createRefresher({http, adapters, store, now, getTitles, getSources, getState, setState, onProgress, onMainDone}) {
   let current = null; // promise of the run in progress
 
   // Never rejects: whatever goes wrong outside an adapter ends the run with what was done so far.
@@ -327,6 +350,7 @@ export function createRefresher({http, adapters, store, now, getTitles, getSourc
     const slowedHere = []; // hosts this run asked the HTTP client to slow down
     let retried = 0;
     let done = 0;
+    let mainDone = 0; // the jobs done that count towards the progress
     let state = null;
     let unsaved = false;
     const save = () => {
@@ -359,7 +383,11 @@ export function createRefresher({http, adapters, store, now, getTitles, getSourc
 
       const jobs = planJobs(state, sources, adapters, titles, now(), {force, titleId});
       const officialSources = enabledSources(sources, adapters).filter(entry => entry.adapter.kind === 'official');
-      let total = jobs.length;
+      let total = countMainJobs(jobs, sources, adapters); // the jobs that count towards the progress
+      // Jobs come and go during the run; only those of a lane that counts change the total.
+      const grow = (lane, n) => {
+        if (!lane.notes) total += n;
+      };
       let stopped = false; // something outside an adapter threw: nothing more is started or recorded
       const givenUp = new Map(); // source given up in this run → the error text it was given up with
       const failuresInARow = new Map();
@@ -390,7 +418,7 @@ export function createRefresher({http, adapters, store, now, getTitles, getSourc
         const message = errorText(error);
         if (failedSources.indexOf(sourceId) < 0) failedSources.push(sourceId);
         givenUp.set(sourceId, message);
-        total -= lane.jobs.length - lane.next;
+        grow(lane, -(lane.jobs.length - lane.next));
         state = sourceFailed(state, sourceId, now(), message, true);
         unsaved = true;
         setState(state);
@@ -411,9 +439,9 @@ export function createRefresher({http, adapters, store, now, getTitles, getSourc
       // The source of a lane was switched off: the jobs not started are dropped, without a word.
       const drop = (lane, also) => {
         lane.off = true;
-        total -= lane.jobs.length - lane.next + also;
+        grow(lane, -(lane.jobs.length - lane.next + also));
         lane.next = lane.jobs.length;
-        if (done > 0 && typeof onProgress === 'function') onProgress(done, total);
+        if (!lane.notes && mainDone > 0 && typeof onProgress === 'function') onProgress(mainDone, total);
       };
 
       // After a listing page: the lane gets as many index jobs as the crawl now says are left.
@@ -425,7 +453,7 @@ export function createRefresher({http, adapters, store, now, getTitles, getSourc
           lane.jobs.splice(lane.next, -more);
         }
         lane.pages += more;
-        total += more;
+        grow(lane, more);
       };
 
       // One lane per source, its jobs in the planned order. The lanes of sources that wait for
@@ -439,7 +467,9 @@ export function createRefresher({http, adapters, store, now, getTitles, getSourc
           // crawl: the index phase of the run, when the adapter has one. pages: its jobs not started yet.
           // indexed: the index is through. off: the source was switched off during the run.
           // lost: a title lost its page in this run.
-          lane = {source, adapter: own(adapters, source.type), jobs: [], next: 0, active: 0, steady: false, slowed: false, crawl: null, pages: 0, indexed: false, off: false, lost: false};
+          // notes: the lane does not count towards the progress.
+          const adapter = own(adapters, source.type);
+          lane = {source, adapter, jobs: [], next: 0, active: 0, steady: false, slowed: false, crawl: null, pages: 0, indexed: false, off: false, lost: false, notes: isNotes(adapter)};
           lanes.set(job.sourceId, lane);
         }
         lane.jobs.push(job);
@@ -449,8 +479,16 @@ export function createRefresher({http, adapters, store, now, getTitles, getSourc
       for (const lane of lanes.values()) {
         (lane.adapter.needsOfficialNewer === true ? late : early).push(lane);
         const paceMs = lane.adapter.paceMs;
-        lane.width = typeof paceMs === 'number' && paceMs > 0 ? 1 : LANE_WIDTH;
-        if (lane.width === 1 && typeof http.pace === 'function') http.pace(hostOf(lane.source.url), paceMs);
+        const paced = typeof paceMs === 'number' && paceMs > 0;
+        // As many jobs at once as the host may have requests under way: more would only wait in the
+        // client. The client says what it gives the host; without it, the same table says so.
+        const host = hostOf(lane.source.url);
+        lane.width = paced ? 1 : hostLimits(lane.adapter.hostClass, host).inFlight;
+        if (paced && typeof http.pace === 'function') http.pace(host, paceMs);
+        if (!paced && typeof lane.adapter.hostClass === 'string' && typeof http.limitHost === 'function') {
+          const given = http.limitHost(host, lane.adapter.hostClass);
+          if (isObject(given) && Number.isFinite(given.inFlight) && given.inFlight >= 1) lane.width = Math.floor(given.inFlight);
+        }
         if (typeof lane.adapter.createCrawl !== 'function') continue;
         // The listing pages come first, as many as are known now; the rest is added as it shows.
         try {
@@ -460,7 +498,7 @@ export function createRefresher({http, adapters, store, now, getTitles, getSourc
           lane.crawl = lane.adapter.createCrawl(lane.source, asked, id => own(own(state.titles, id), sourceId), own(own(state.sources, sourceId), 'seen'), installed);
           lane.pages = pagesLeft(lane);
           for (let i = 0; i < lane.pages; i++) lane.jobs.unshift({sourceId, mode: 'index'});
-          total += lane.pages;
+          grow(lane, lane.pages);
         } catch (error) {
           // Without its index the adapter cannot be asked about any title: nothing is asked, what
           // is stored stays, and the source failed for this run.
@@ -571,7 +609,7 @@ export function createRefresher({http, adapters, store, now, getTitles, getSourc
           failuresInARow.set(sourceId, failures);
           if (failures >= MAX_FAILURES_IN_A_ROW && !wasGivenUp) {
             givenUp.set(sourceId, message);
-            total -= lane.jobs.length - lane.next; // the jobs not started; the ones under way still count
+            grow(lane, -(lane.jobs.length - lane.next)); // the jobs not started; the ones under way still count
           }
           if (job.mode === 'title') {
             const entry = failedTitleEntry(state, job.titleId, sourceId, at, message);
@@ -607,7 +645,7 @@ export function createRefresher({http, adapters, store, now, getTitles, getSourc
                 if (!titlesById.has(titleId) || planned.has(titleId)) continue;
                 planned.add(titleId);
                 lane.jobs.push({sourceId, titleId, mode: 'title'});
-                total += 1;
+                grow(lane, 1);
               }
             }
           }
@@ -635,7 +673,10 @@ export function createRefresher({http, adapters, store, now, getTitles, getSourc
         unsaved = true;
         setState(state);
         if (done % SAVE_EVERY === 0) save();
-        if (typeof onProgress === 'function') onProgress(done, total);
+        if (!lane.notes) {
+          mainDone += 1;
+          if (typeof onProgress === 'function') onProgress(mainDone, total);
+        }
         return false;
       };
 
@@ -643,10 +684,24 @@ export function createRefresher({http, adapters, store, now, getTitles, getSourc
       // start at once. The late ones (they wait for official patches) start when the lanes of
       // the official sources are through, whatever the other early lanes are still doing.
       const official = early.filter(lane => lane.adapter.kind === 'official');
+      const main = [...lanes.values()].filter(lane => !lane.notes);
       const through = lane => lane.active === 0 && (lane.next >= lane.jobs.length || givenUp.has(lane.source.id));
       await new Promise(resolve => {
         let active = 0;
         let lateStarted = false;
+        let mainThrough = false;
+        // Once, when the lanes that count towards the progress are through (or the run stopped
+        // starting jobs); what is under way then is notes.
+        const checkMain = () => {
+          if (mainThrough || !main.every(lane => lane.active === 0 && (stopped || through(lane)))) return;
+          mainThrough = true;
+          if (typeof onMainDone !== 'function') return;
+          try {
+            onMainDone({at: now(), notesLeft: active > 0});
+          } catch {
+            // the run goes on without the caller
+          }
+        };
         const launch = (lane, job) => {
           const askedSlowed = lane.slowed;
           active += 1;
@@ -667,6 +722,7 @@ export function createRefresher({http, adapters, store, now, getTitles, getSourc
             }
             fill(lane);
             startLate();
+            checkMain();
             if (active === 0) resolve();
           };
           ask(lane, job).then(answer => landed(false, answer), error => landed(true, error));
@@ -689,6 +745,9 @@ export function createRefresher({http, adapters, store, now, getTitles, getSourc
         };
         for (const lane of early) fill(lane);
         startLate();
+        // Not at once: start() has to have returned, so the caller sees the run as running. Queued
+        // before the run can resolve, so it lands first.
+        Promise.resolve().then(checkMain);
         if (active === 0) resolve();
       });
     } catch {

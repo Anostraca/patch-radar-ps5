@@ -6,6 +6,7 @@ set -euo pipefail
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 ROOT=$(dirname "$HERE")
 T=${PATCH_RADAR_TOOLCHAIN:-$HOME/.cache/patch-radar}
+case $T in /*) ;; *) T=$PWD/$T ;; esac
 R=$T/ps5-react
 TITLE_ID=PPSA99562
 
@@ -29,9 +30,15 @@ firmware_unpatched() {
   ! grep -qF 'updates-helper: numeric firmware v2' "$FIRMWARE_PATCHED" 2>/dev/null \
     || ! grep -qF 'updates-helper: numeric firmware v2' "$FIRMWARE_HEADER_PATCHED" 2>/dev/null
 }
-# The framework source that setup-toolchain.sh patches so that four web requests run at once.
+# The framework source that setup-toolchain.sh patches so that several web requests run at once:
+# REQUEST_POOL_SIZE of them (read from setup-toolchain.sh). A checkout patched for another size, such
+# as the first four-member pool, counts as unpatched and is upgraded by the setup.
 POOL_PATCHED=$R/native/shared/network.cpp
-pool_unpatched() { ! grep -qF 'updates-helper: request pool' "$POOL_PATCHED" 2>/dev/null; }
+REQUEST_POOL_SIZE=$(sed -n 's/^REQUEST_POOL_SIZE=\([0-9][0-9]*\)$/\1/p' "$HERE/setup-toolchain.sh")
+pool_unpatched() {
+  ! grep -qF 'updates-helper: request pool' "$POOL_PATCHED" 2>/dev/null || [ -z "$REQUEST_POOL_SIZE" ] \
+    || ! grep -qxF "constexpr std::size_t request_pool_size = $REQUEST_POOL_SIZE; // updates-helper: request pool size." "$POOL_PATCHED" 2>/dev/null
+}
 # The same source, patched once more so the pool says in the log what it did.
 stats_unpatched() { ! grep -qF 'updates-helper: request pool stats' "$POOL_PATCHED" 2>/dev/null; }
 # The framework sources that setup-toolchain.sh patches for Sound.loop/Sound.stopLoop (menu music). "v2":
@@ -58,9 +65,34 @@ APP_VERSION=$(node -e 'process.stdout.write(String(JSON.parse(require("fs").read
 client_unpatched() {
   ! grep -qF "set(CURLOPT_USERAGENT, \"PatchRadar/$APP_VERSION\"); // updates-helper: client name." "$CLIENT_PATCHED" 2>/dev/null
 }
+# The framework sources that setup-toolchain.sh patches so that the title speaks HTTP/2 (v2: HTTP/1.1
+# where libcurl has no HTTP/2) and links the libcurl.a and libnghttp2.a it builds under $T/http2/out.
+# Also unpatched: libraries whose stamp does not name the recipe revision and tarball hashes pinned in
+# setup-toolchain.sh (read from there; an empty read counts as unpatched), or that no longer hash to
+# the values the stamp recorded.
+HTTP2_PATCHED=("$R/tools/build_ps5.py" "$R/native/shared/network.cpp")
+HTTP2_STAMP=$T/http2/out/.complete
+pinned() { sed -n "s/^$1=\\([0-9a-f][0-9a-f]*\\)\$/\\1/p" "$HERE/setup-toolchain.sh"; }
+H2_RECIPE=$(pinned H2_RECIPE)
+NGHTTP2_SHA256=$(pinned NGHTTP2_SHA256)
+CURL_SHA256=$(pinned CURL_SHA256)
+http2_unpatched() {
+  local lib
+  grep -qF 'updates-helper: http2' "${HTTP2_PATCHED[0]}" 2>/dev/null || return 0
+  grep -qF 'updates-helper: http2 v2' "${HTTP2_PATCHED[1]}" 2>/dev/null || return 0
+  [ -n "$H2_RECIPE" ] && [ -n "$NGHTTP2_SHA256" ] && [ -n "$CURL_SHA256" ] || return 0
+  grep -qx "recipe $H2_RECIPE" "$HTTP2_STAMP" 2>/dev/null || return 0
+  grep -qxE "nghttp2 [^ ]+ $NGHTTP2_SHA256" "$HTTP2_STAMP" || return 0
+  grep -qxE "curl [^ ]+ $CURL_SHA256" "$HTTP2_STAMP" || return 0
+  for lib in libcurl.a libnghttp2.a; do
+    [ -f "$T/http2/out/lib/$lib" ] || return 0
+    grep -qxF "$lib $(shasum -a 256 "$T/http2/out/lib/$lib" | cut -d' ' -f1)" "$HTTP2_STAMP" || return 0
+  done
+  return 1
+}
 
 # Setup check: a missing checkout or venv, or a checkout without one of the patches, is prepared first.
-if [ ! -d "$R" ] || [ ! -x "$R/.venv/bin/python3" ] || unpatched || firmware_unpatched || pool_unpatched || stats_unpatched || loop_unpatched || utc_unpatched || client_unpatched; then
+if [ ! -d "$R" ] || [ ! -x "$R/.venv/bin/python3" ] || unpatched || firmware_unpatched || pool_unpatched || stats_unpatched || loop_unpatched || utc_unpatched || client_unpatched || http2_unpatched; then
   "$HERE/setup-toolchain.sh"
 fi
 if unpatched; then
@@ -74,8 +106,8 @@ if firmware_unpatched; then
   exit 1
 fi
 if pool_unpatched; then
-  echo "build: $POOL_PATCHED is missing or lacks the request-pool patch after setup-toolchain.sh;" >&2
-  echo "build: the title's web requests would run one at a time, so nothing was built" >&2
+  echo "build: $POOL_PATCHED is missing or lacks the request-pool patch for ${REQUEST_POOL_SIZE:-?} members after" >&2
+  echo "build: setup-toolchain.sh; the title's web requests would not run as many at once, so nothing was built" >&2
   exit 1
 fi
 if stats_unpatched; then
@@ -96,6 +128,22 @@ fi
 if client_unpatched; then
   echo "build: $CLIENT_PATCHED lacks the client-name patch for PatchRadar/$APP_VERSION after setup-toolchain.sh;" >&2
   echo "build: the title would not say its own name to the sites, so nothing was built" >&2
+  exit 1
+fi
+if http2_unpatched; then
+  echo "build: ${HTTP2_PATCHED[*]} lack the http2 patch (v2), or $T/http2/out does not hold the libcurl.a and" >&2
+  echo "build: libnghttp2.a pinned in setup-toolchain.sh, after setup-toolchain.sh; the title would not speak" >&2
+  echo "build: HTTP/2 as pinned, so nothing was built" >&2
+  exit 1
+fi
+# The JS client (app/src/core/http.js, MAX_IN_FLIGHT) and the native request pool must be as wide as
+# each other: a narrower pool makes requests wait for a member, a wider one runs idle threads.
+HTTP_JS=$ROOT/app/src/core/http.js
+JS_WIDTH=$(sed -n 's/^export const MAX_IN_FLIGHT = \([0-9][0-9]*\);$/\1/p' "$HTTP_JS" 2>/dev/null || true)
+if [ -z "$JS_WIDTH" ] || [ "$JS_WIDTH" != "$REQUEST_POOL_SIZE" ]; then
+  echo "build: $HTTP_JS must contain exactly one line 'export const MAX_IN_FLIGHT = $REQUEST_POOL_SIZE;'" >&2
+  echo "build: (found: '$(printf '%s' "${JS_WIDTH:-none}" | tr '\n' ' ')'), the native request pool's size (REQUEST_POOL_SIZE in setup-toolchain.sh);" >&2
+  echo "build: the JS client and the pool would disagree, so nothing was built" >&2
   exit 1
 fi
 

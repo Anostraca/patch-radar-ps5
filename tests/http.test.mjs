@@ -2,7 +2,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {createFakeClock} from './helpers/fake-clock.mjs';
-import {hostOf, HttpError, createHttpClient} from '../app/src/core/http.js';
+import {hostOf, HttpError, createHttpClient, MAX_IN_FLIGHT, HOST_CLASSES, hostLimits} from '../app/src/core/http.js';
 
 function response(status = 200, body = '', headers = {}) {
   return {status, headers, text: async () => body};
@@ -235,19 +235,31 @@ test('gets to different hosts: no gap, both under way at once', async () => {
   assert.equal(second.value.text, 'b');
 });
 
-test('at most four requests in flight over all hosts: the fifth starts when one settles', async () => {
+test('at most eight requests in flight over all hosts: the ninth starts when one settles', async () => {
+  assert.equal(MAX_IN_FLIGHT, 8);
   const {clock, calls, client} = setup();
-  for (const host of ['a', 'b', 'c', 'd', 'e', 'f']) outcome(host === 'c' ? client.post(`https://${host}.example/1`, {body: 'x'}) : client.get(`https://${host}.example/1`));
+  const hosts = ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j'];
+  for (const host of hosts) outcome(host === 'c' ? client.post(`https://${host}.example/1`, {body: 'x'}) : client.get(`https://${host}.example/1`));
   await clock.advance(5000);
-  assert.deepEqual(calls.map(call => call.url), ['https://a.example/1', 'https://b.example/1', 'https://c.example/1', 'https://d.example/1']);
+  assert.deepEqual(calls.map(call => call.url), hosts.slice(0, 8).map(host => `https://${host}.example/1`));
   calls[2].resolve(response());
   await clock.advance(0);
-  assert.equal(calls.length, 5);
-  assert.equal(calls[4].url, 'https://e.example/1');
+  assert.equal(calls.length, 9);
+  assert.equal(calls[8].url, 'https://i.example/1');
   calls[0].reject(new Error('Http.request: Could not connect to server'));
   await clock.advance(0);
-  assert.equal(calls.length, 6);
-  assert.equal(calls[5].url, 'https://f.example/1');
+  assert.equal(calls.length, 10);
+  assert.equal(calls[9].url, 'https://j.example/1');
+});
+
+test('maxInFlight: 4 is the client of the native pool of four', async () => {
+  const {clock, calls, client} = setup({maxInFlight: 4});
+  for (const host of ['a', 'b', 'c', 'd', 'e']) outcome(client.get(`https://${host}.example/1`));
+  await clock.advance(5000);
+  assert.equal(calls.length, 4);
+  calls[0].resolve(response());
+  await clock.advance(0);
+  assert.equal(calls[4].url, 'https://e.example/1');
 });
 
 test('maxInFlight: 1 is the old one-at-a-time client', async () => {
@@ -287,29 +299,30 @@ test('at most two requests in flight on one host, started 250 ms apart; the thir
   assert.equal(calls.length, 4);
 });
 
-test('overlap: 4 in flight overall, 2 per host, starts on one host at least 250 ms apart, a handful of timers', async () => {
+test('overlap: 8 in flight overall, 2 per host, starts on one host at least 250 ms apart, a handful of timers', async () => {
   const clock = createFakeClock();
   const net = autoNet(clock, () => 1000);
   const timers = countedTimers(clock);
   const client = createHttpClient({request: net.request, now: clock.now, setTimeout: timers.setTimeout, clearTimeout: timers.clearTimeout});
   const results = [];
+  const hosts = ['a', 'b', 'c', 'd', 'e'];
   for (let i = 0; i < 12; i++) {
-    for (const host of ['a', 'b', 'c']) results.push(outcome(client.get(`https://${host}.example/${i}`)));
+    for (const host of hosts) results.push(outcome(client.get(`https://${host}.example/${i}`)));
   }
   await clock.advance(60000);
 
-  assert.equal(results.filter(result => result.done && result.error === undefined).length, 36);
-  assert.equal(net.peak, 4);
-  for (const host of ['a.example', 'b.example', 'c.example']) {
+  assert.equal(results.filter(result => result.done && result.error === undefined).length, 60);
+  assert.equal(net.peak, 8);
+  for (const host of hosts.map(name => `${name}.example`)) {
     assert.equal(net.peakPerHost.get(host), 2, host);
     const starts = net.startsOf(host);
     assert.equal(starts.length, 12);
     for (let i = 1; i < starts.length; i++) assert.ok(starts[i] - starts[i - 1] >= 250, `${host}: ${starts[i - 1]} then ${starts[i]}`);
   }
-  // 36 requests of 1 s, four at a time: nine seconds and the odd gap, not 36
-  assert.ok(net.starts[35].at < 10000, `last start at ${net.starts[35].at}`);
+  // 60 requests of 1 s, eight at a time: under nine seconds, not 60
+  assert.ok(net.starts[59].at < 9000, `last start at ${net.starts[59].at}`);
   // one give-up timer per request under way and one wake-up, however many wait
-  assert.ok(timers.peak <= 5, `peak ${timers.peak} timers`);
+  assert.ok(timers.peak <= 9, `peak ${timers.peak} timers`);
   assert.equal(timers.live.size, 0);
   assert.deepEqual(client.deadHosts(), []);
 });
@@ -430,119 +443,127 @@ test('request never settles: given up on after 15 s, asked once more by the clie
   assert.equal(calls.length, 3);
 });
 
-test('a native layer that answers one at a time: requests that waited too long behind others are asked again, nothing fails', async () => {
-  // Four go out at once, the console works them off one by one, 8 s each for the searches: the
-  // ones at the back of that line get no answer in 15 s through no fault of their hosts.
-  const clock = createFakeClock();
-  const net = serialNet(clock, url => (hostOf(url) === 'official.example' ? 1000 : 8000));
-  const client = createHttpClient({request: net.request, now: clock.now, setTimeout: clock.setTimeout, clearTimeout: clock.clearTimeout});
-  const paths = ['store.example/1', 'store.example/2', 'store.example/3', 'search.example/1', 'official.example/1', 'official.example/2'];
-  const results = paths.map(path => outcome(client.get(`https://${path}`)));
-  await clock.advance(14999);
-  assert.equal(client.isSerial(), false);
-  assert.equal(net.starts.length, 5);
-  await clock.advance(120000);
+for (const W of [4, MAX_IN_FLIGHT]) {
+  test(`a native layer that answers one at a time: requests that waited too long behind others are asked again, nothing fails (${W} at once)`, async () => {
+    // W go out at once, the console works them off one by one, 8 s each for the searches: the
+    // ones at the back of that line get no answer in 15 s through no fault of their hosts.
+    const clock = createFakeClock();
+    const net = serialNet(clock, url => (hostOf(url) === 'official.example' ? 1000 : 8000));
+    const client = createHttpClient({request: net.request, now: clock.now, setTimeout: clock.setTimeout, clearTimeout: clock.clearTimeout, maxInFlight: W});
+    // more hosts for a wider client: the width is full from the start either way
+    const fill = Array.from({length: W - 4}, (_, i) => `fill${i}.example/1`);
+    const paths = ['store.example/1', 'store.example/2', 'store.example/3', 'search.example/1', 'official.example/1', 'official.example/2', ...fill];
+    const results = paths.map(path => outcome(client.get(`https://${path}`)));
+    await clock.advance(14999);
+    assert.equal(client.isSerial(), false);
+    assert.equal(net.starts.length, W + 1); // W at once, one more when the first answer came
+    await clock.advance(10 * 60000);
 
-  for (let i = 0; i < paths.length; i++) assert.equal(results[i].value && results[i].value.text, `https://${paths[i]}`, paths[i]);
-  assert.deepEqual(client.deadHosts(), []);
-  assert.equal(client.isSerial(), true);
-  // from the first give-up on, a request is sent only when nothing else is under way
-  const later = net.starts.filter(start => start.at >= 15000);
-  assert.ok(later.length >= 4, `${later.length} starts`);
-  assert.ok(later.every(start => start.alone), JSON.stringify(later));
-  const stats = client.stats();
-  assert.equal(stats.hosts['official.example'].timeouts, 1);
-  assert.equal(stats.requests, net.starts.length);
-  assert.equal(stats.peakInFlight, 4);
-});
+    for (let i = 0; i < paths.length; i++) assert.equal(results[i].value && results[i].value.text, `https://${paths[i]}`, paths[i]);
+    assert.deepEqual(client.deadHosts(), []);
+    assert.equal(client.isSerial(), true);
+    // from the first give-up on, a request is sent only when nothing else is under way
+    const later = net.starts.filter(start => start.at >= 15000);
+    assert.ok(later.length >= 4, `${later.length} starts`);
+    assert.ok(later.every(start => start.alone), JSON.stringify(later));
+    const stats = client.stats();
+    assert.equal(stats.hosts['official.example'].timeouts, 1);
+    assert.equal(stats.requests, net.starts.length);
+    assert.equal(stats.peakInFlight, W);
+  });
+}
 
-test('falling back to one at a time: what is under way ends first, then the request given up on is asked again before the others', async () => {
-  const {clock, calls, client} = setup();
-  const hung = outcome(client.get('https://hung.example/1'));
-  const others = ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h'].map(host => outcome(client.get(`https://${host}.example/1`)));
-  const answer = async n => {
-    calls[n].resolve(response(200, calls[n].url));
+for (const W of [4, MAX_IN_FLIGHT]) {
+  test(`falling back to one at a time: what is under way ends first, then the request given up on is asked again before the others (${W} at once)`, async () => {
+    const {clock, calls, client} = setup({maxInFlight: W});
+    const hung = outcome(client.get('https://hung.example/1'));
+    const names = Array.from({length: 2 * W}, (_, i) => `o${i}`);
+    const others = names.map(host => outcome(client.get(`https://${host}.example/1`)));
+    const answer = async n => {
+      calls[n].resolve(response(200, calls[n].url));
+      await clock.advance(0);
+    };
     await clock.advance(0);
-  };
-  await clock.advance(0);
-  assert.equal(calls.length, 4); // hung, a, b, c
-  await clock.advance(3000);
-  await answer(1);
-  await answer(2);
-  await answer(3);
-  assert.equal(calls.length, 7); // d, e, f took the three free slots
-  await clock.advance(12000);
-  assert.equal(clock.now(), 15000);
-  assert.equal(calls[0].options.signal.aborted, true);
-  assert.equal(hung.done, false);
-  assert.equal(client.isSerial(), true);
-  await clock.advance(500);
-  calls[0].reject(new Error('Http.request: cancelled'));
-  await clock.advance(0);
-  assert.equal(calls.length, 7); // its slot is free, but d, e and f are still under way
-  await answer(4);
-  await answer(5);
-  assert.equal(calls.length, 7);
-  assert.equal(others.filter(result => result.done && result.error === undefined).length, 5);
-  await answer(6);
-  // nothing under way: the oldest request goes, and that is the one that was given up on
-  assert.equal(calls.length, 8);
-  assert.equal(calls[7].url, 'https://hung.example/1');
-  calls[7].resolve(response(200, 'slow, but there'));
-  await clock.advance(0);
-  assert.equal(hung.value.text, 'slow, but there');
-  assert.equal(calls.length, 9);
-  assert.equal(calls[8].url, 'https://g.example/1');
-  await clock.advance(5000);
-  assert.equal(calls.length, 9); // one at a time
-  await answer(8);
-  assert.equal(calls[9].url, 'https://h.example/1');
-  // a request sent alone has no second chance: 15 s, then its host is dead
-  await clock.advance(15000);
-  assert.equal(others[7].error.kind, 'timeout');
-  assert.deepEqual(client.deadHosts(), ['h.example']);
-});
-
-test('requests under way when the client falls back get their second try too, one at a time', async () => {
-  const {clock, calls, client} = setup();
-  const hung = ['h1', 'h2', 'h3', 'h4'].map(host => outcome(client.get(`https://${host}.example/1`)));
-  const waiting = outcome(client.get('https://ok.example/1'));
-  const second = outcome(client.get('https://ok.example/2'));
-  await clock.advance(15000);
-  assert.deepEqual(client.deadHosts(), []);
-  assert.equal(hung.filter(result => result.done).length, 0);
-  assert.equal(calls.filter(call => call.options.signal.aborted).length, 4);
-  assert.equal(calls.length, 4); // all four slots are held by requests the client gave up on
-  await clock.advance(1999);
-  assert.equal(calls.length, 4);
-  await clock.advance(1);
-  assert.equal(calls.length, 5);
-  assert.equal(calls[4].url, 'https://h1.example/1');
-  await clock.advance(14999);
-  assert.deepEqual(client.deadHosts(), []);
-  await clock.advance(1);
-  assert.equal(hung[0].error.kind, 'timeout'); // no answer twice
-  assert.deepEqual(client.deadHosts(), ['h1.example']);
-  assert.equal(calls.length, 5);
-  await clock.advance(2000);
-  for (const [n, host] of [[5, 'h2'], [6, 'h3'], [7, 'h4']]) {
-    assert.equal(calls.length, n + 1);
-    assert.equal(calls[n].url, `https://${host}.example/1`);
-    calls[n].resolve(response(200, host));
+    assert.equal(calls.length, W); // hung and W - 1 others
+    await clock.advance(3000);
+    for (let n = 1; n < W; n++) await answer(n);
+    assert.equal(calls.length, 2 * W - 1); // W - 1 more took the free slots
+    await clock.advance(12000);
+    assert.equal(clock.now(), 15000);
+    assert.equal(calls[0].options.signal.aborted, true);
+    assert.equal(hung.done, false);
+    assert.equal(client.isSerial(), true);
+    await clock.advance(500);
+    calls[0].reject(new Error('Http.request: cancelled'));
     await clock.advance(0);
-  }
-  assert.deepEqual(hung.slice(1).map(result => result.value.text), ['h2', 'h3', 'h4']);
-  assert.equal(calls[8].url, 'https://ok.example/1');
-  await clock.advance(1000);
-  assert.equal(calls.length, 9);
-  calls[8].resolve(response(200, 'fine'));
-  await clock.advance(0);
-  calls[9].resolve(response(200, 'too'));
-  await clock.advance(0);
-  assert.equal(waiting.value.text, 'fine');
-  assert.equal(second.value.text, 'too');
-  assert.deepEqual(client.deadHosts(), ['h1.example']);
-});
+    assert.equal(calls.length, 2 * W - 1); // its slot is free, but W - 1 others are still under way
+    for (let n = W; n < 2 * W - 2; n++) await answer(n);
+    assert.equal(calls.length, 2 * W - 1);
+    assert.equal(others.filter(result => result.done && result.error === undefined).length, 2 * W - 3);
+    await answer(2 * W - 2);
+    // nothing under way: the oldest request goes, and that is the one that was given up on
+    assert.equal(calls.length, 2 * W);
+    assert.equal(calls[2 * W - 1].url, 'https://hung.example/1');
+    calls[2 * W - 1].resolve(response(200, 'slow, but there'));
+    await clock.advance(0);
+    assert.equal(hung.value.text, 'slow, but there');
+    assert.equal(calls.length, 2 * W + 1);
+    assert.equal(calls[2 * W].url, `https://${names[2 * W - 2]}.example/1`);
+    await clock.advance(5000);
+    assert.equal(calls.length, 2 * W + 1); // one at a time
+    await answer(2 * W);
+    assert.equal(calls[2 * W + 1].url, `https://${names[2 * W - 1]}.example/1`);
+    // a request sent alone has no second chance: 15 s, then its host is dead
+    await clock.advance(15000);
+    assert.equal(others[2 * W - 1].error.kind, 'timeout');
+    assert.deepEqual(client.deadHosts(), [`${names[2 * W - 1]}.example`]);
+  });
+}
+
+for (const W of [4, MAX_IN_FLIGHT]) {
+  test(`requests under way when the client falls back get their second try too, one at a time (${W} at once)`, async () => {
+    const {clock, calls, client} = setup({maxInFlight: W});
+    const names = Array.from({length: W}, (_, i) => `h${i + 1}`);
+    const hung = names.map(host => outcome(client.get(`https://${host}.example/1`)));
+    const waiting = outcome(client.get('https://ok.example/1'));
+    const second = outcome(client.get('https://ok.example/2'));
+    await clock.advance(15000);
+    assert.deepEqual(client.deadHosts(), []);
+    assert.equal(hung.filter(result => result.done).length, 0);
+    assert.equal(calls.filter(call => call.options.signal.aborted).length, W);
+    assert.equal(calls.length, W); // all slots are held by requests the client gave up on
+    await clock.advance(1999);
+    assert.equal(calls.length, W);
+    await clock.advance(1);
+    assert.equal(calls.length, W + 1);
+    assert.equal(calls[W].url, 'https://h1.example/1');
+    await clock.advance(14999);
+    assert.deepEqual(client.deadHosts(), []);
+    await clock.advance(1);
+    assert.equal(hung[0].error.kind, 'timeout'); // no answer twice
+    assert.deepEqual(client.deadHosts(), ['h1.example']);
+    assert.equal(calls.length, W + 1);
+    await clock.advance(2000);
+    for (let k = 1; k < W; k++) {
+      const n = W + k;
+      assert.equal(calls.length, n + 1);
+      assert.equal(calls[n].url, `https://${names[k]}.example/1`);
+      calls[n].resolve(response(200, names[k]));
+      await clock.advance(0);
+    }
+    assert.deepEqual(hung.slice(1).map(result => result.value.text), names.slice(1));
+    assert.equal(calls[2 * W].url, 'https://ok.example/1');
+    await clock.advance(1000);
+    assert.equal(calls.length, 2 * W + 1);
+    calls[2 * W].resolve(response(200, 'fine'));
+    await clock.advance(0);
+    calls[2 * W + 1].resolve(response(200, 'too'));
+    await clock.advance(0);
+    assert.equal(waiting.value.text, 'fine');
+    assert.equal(second.value.text, 'too');
+    assert.deepEqual(client.deadHosts(), ['h1.example']);
+  });
+}
 
 test('a request given up on is not asked again when its host died in the meantime', async () => {
   const {clock, calls, client} = setup();
@@ -574,8 +595,8 @@ test('a request with its own timeoutMs keeps it when it is asked again', async (
   assert.equal(quick.error.message, 'no answer from a.example in 500 ms');
 });
 
-test('resetRun: several at a time again, and no host is dead for having been asked twice', async () => {
-  const {clock, calls, client} = setup();
+for (const W of [4, MAX_IN_FLIGHT]) test(`resetRun: several at a time again, and no host is dead for having been asked twice (${W} at once)`, async () => {
+  const {clock, calls, client} = setup({maxInFlight: W});
   const slow = outcome(client.get('https://slow.example/1'));
   await clock.advance(15000);
   assert.equal(client.isSerial(), true);
@@ -585,14 +606,14 @@ test('resetRun: several at a time again, and no host is dead for having been ask
   calls[1].resolve(response(200, 'at last'));
   await clock.advance(0);
   assert.equal(slow.value.text, 'at last');
-  for (const host of ['a', 'b', 'c', 'd', 'e']) outcome(client.get(`https://${host}.example/1`));
+  for (let i = 0; i <= W; i++) outcome(client.get(`https://h${i}.example/1`));
   await clock.advance(1000);
   assert.equal(calls.length, 3);
 
   client.resetRun();
   assert.equal(client.isSerial(), false);
   await clock.advance(0);
-  assert.equal(calls.length, 6); // four under way
+  assert.equal(calls.length, 2 + W); // the full width under way
   assert.deepEqual(client.deadHosts(), []);
 });
 
@@ -777,7 +798,7 @@ test('request throws synchronously: the host is not dead, the request is tried a
   assert.equal(timers.live.size, 0);
 });
 
-test('request keeps throwing: two more tries, then kind busy without the URL; no slot and no timer is lost', async () => {
+for (const W of [4, MAX_IN_FLIGHT]) test(`request keeps throwing: two more tries, then kind busy without the URL; no slot and no timer is lost (${W} at once)`, async () => {
   const clock = createFakeClock();
   const timers = countedTimers(clock);
   const net = fakeRequest();
@@ -790,7 +811,7 @@ test('request keeps throwing: two more tries, then kind busy without the URL; no
     }
     return net.request(url, options);
   };
-  const client = createHttpClient({request, now: clock.now, setTimeout: timers.setTimeout, clearTimeout: timers.clearTimeout});
+  const client = createHttpClient({request, now: clock.now, setTimeout: timers.setTimeout, clearTimeout: timers.clearTimeout, maxInFlight: W});
   const first = outcome(client.get('https://a.example/secret-path?key=1'));
   const second = outcome(client.post('https://a.example/2', {body: 'x'}));
   await clock.advance(3999);
@@ -816,17 +837,17 @@ test('request keeps throwing: two more tries, then kind busy without the URL; no
   net.calls[0].resolve(response(200, 'through'));
   await clock.advance(0);
   assert.equal(second.value.text, 'through');
-  // every slot is still there: four at once
-  for (const host of ['b', 'c', 'd', 'e', 'f']) outcome(client.get(`https://${host}.example/1`));
+  // every slot is still there: W at once
+  for (let i = 0; i <= W; i++) outcome(client.get(`https://h${i}.example/1`));
   await clock.advance(0);
-  assert.equal(net.calls.length, 5);
+  assert.equal(net.calls.length, 1 + W);
   for (const call of net.calls.slice(1)) call.resolve(response());
   await clock.advance(0);
-  assert.equal(net.calls.length, 6);
-  net.calls[5].resolve(response());
+  assert.equal(net.calls.length, 2 + W);
+  net.calls[1 + W].resolve(response());
   await clock.advance(60000);
   assert.equal(timers.live.size, 0);
-  assert.ok(timers.peak <= 5, `peak ${timers.peak} timers`);
+  assert.ok(timers.peak <= W + 1, `peak ${timers.peak} timers`);
 });
 
 test('request throws synchronously while another is under way: that one is left alone', async () => {
@@ -1191,9 +1212,9 @@ test('slowDown takes a URL as well, waits for requests under way, and resetRun u
   assert.equal(calls.length, 5);
 });
 
-test('get, post, resetRun, deadHosts, slowDown, slowedHosts, isSerial, pace and stats are the whole client', () => {
+test('get, post, resetRun, deadHosts, slowDown, slowedHosts, isSerial, pace, limitHost, limits and stats are the whole client', () => {
   const {client} = setup();
-  assert.deepEqual(Object.keys(client).sort(), ['deadHosts', 'get', 'isSerial', 'pace', 'post', 'resetRun', 'slowDown', 'slowedHosts', 'stats']);
+  assert.deepEqual(Object.keys(client).sort(), ['deadHosts', 'get', 'isSerial', 'limitHost', 'limits', 'pace', 'post', 'resetRun', 'slowDown', 'slowedHosts', 'stats']);
 });
 
 test('stats: requests, most at once, time with something under way, summed latency, and per host count, average, longest and timeouts', async () => {
@@ -1463,4 +1484,189 @@ test('pace: a give-up that never leaves the native layer frees the paced host af
   assert.equal(short.calls.length, 1);
   await short.clock.advance(1);
   assert.equal(short.calls.length, 2);
+});
+
+// ---------------------------------------------------------------- host classes
+
+const CDN = 'raw.githubusercontent.com';
+const PROSPERO = 'prosperopatches.com';
+
+test('HOST_CLASSES: the default host, a CDN and the patch-history sites, each class with its own hosts', () => {
+  assert.deepEqual(JSON.parse(JSON.stringify(HOST_CLASSES)), {
+    default: {inFlight: 2, gapMs: 250, hosts: []},
+    cdn: {inFlight: 6, gapMs: 50, hosts: [CDN]},
+    'patch-history': {inFlight: 3, gapMs: 150, hosts: [PROSPERO, 'orbispatches.com']},
+  });
+  assert.ok(Object.isFrozen(HOST_CLASSES) && Object.isFrozen(HOST_CLASSES.cdn) && Object.isFrozen(HOST_CLASSES.cdn.hosts));
+  assert.equal(hostLimits('cdn', CDN), HOST_CLASSES.cdn);
+  assert.equal(hostLimits('cdn', 'https://Raw.GitHubUserContent.com/a/{titleId}.json'), HOST_CLASSES.cdn, 'a URL, in any case');
+  assert.equal(hostLimits('patch-history', 'https://orbispatches.com'), HOST_CLASSES['patch-history']);
+  // a host that is not on the class's own list: the default, however close the name
+  for (const host of ['cdn.example', `www.${CDN}`, `${CDN}.example`, 'githubusercontent.com', PROSPERO, '']) {
+    assert.equal(hostLimits('cdn', host), HOST_CLASSES.default, host);
+  }
+  assert.equal(hostLimits('patch-history', CDN), HOST_CLASSES.default);
+  for (const name of [undefined, null, '', 'CDN', 'default', 'toString', '__proto__', 7]) assert.equal(hostLimits(name, CDN), HOST_CLASSES.default, String(name));
+});
+
+test('limitHost cdn: six at once on the host, 50 ms apart; a default host beside it keeps two and 250 ms; eight in all', async () => {
+  const clock = createFakeClock();
+  const net = autoNet(clock, () => 1000);
+  const client = createHttpClient({request: net.request, now: clock.now, setTimeout: clock.setTimeout, clearTimeout: clock.clearTimeout});
+  assert.deepEqual(client.limitHost(`https://Raw.GitHubUserContent.com/x/{titleId}.json`, 'cdn'), {inFlight: 6, gapMs: 50});
+  const results = [];
+  for (let i = 0; i < 20; i++) results.push(outcome(client.get(`https://${CDN}/${i}.json`)));
+  for (let i = 0; i < 6; i++) results.push(outcome(client.get(`https://plain.example/${i}`)));
+  await clock.advance(250);
+  assert.deepEqual(net.startsOf(CDN), [0, 50, 100, 150, 200, 250]);
+  assert.deepEqual(net.startsOf('plain.example'), [0, 250]);
+  await clock.advance(60000);
+  assert.ok(results.every(result => result.done && result.error === undefined));
+  assert.equal(net.peakPerHost.get(CDN), 6);
+  assert.equal(net.peakPerHost.get('plain.example'), 2);
+  assert.equal(net.peak, 8);
+  for (const [host, gap] of [[CDN, 50], ['plain.example', 250]]) {
+    const starts = net.startsOf(host);
+    for (let i = 1; i < starts.length; i++) assert.ok(starts[i] - starts[i - 1] >= gap, `${host}: ${starts[i - 1]} then ${starts[i]}`);
+  }
+});
+
+test('limitHost patch-history: three at once, 150 ms apart', async () => {
+  const {clock, calls, client} = setup();
+  assert.deepEqual(client.limitHost(PROSPERO, 'patch-history'), {inFlight: 3, gapMs: 150});
+  for (let i = 1; i <= 5; i++) outcome(client.get(`https://${PROSPERO}/${i}`));
+  await clock.advance(149);
+  assert.equal(calls.length, 1);
+  await clock.advance(1);
+  assert.equal(calls.length, 2);
+  await clock.advance(150);
+  assert.equal(calls.length, 3);
+  await clock.advance(5000);
+  assert.equal(calls.length, 3); // at its limit
+  calls[0].resolve(response());
+  await clock.advance(0);
+  assert.equal(calls.length, 4);
+  calls[1].resolve(response());
+  await clock.advance(149);
+  assert.equal(calls.length, 4); // the gap counts from the last start
+  await clock.advance(1);
+  assert.equal(calls.length, 5);
+});
+
+test('limitHost: a host that is not on the class\'s list keeps the ordinary limits, and so does every other request to it', async () => {
+  const {clock, calls, client} = setup();
+  // an overdrive source whose address was changed to another site
+  assert.deepEqual(client.limitHost('https://mirror.example/releases/{titleId}.json', 'cdn'), {inFlight: 2, gapMs: 250});
+  assert.deepEqual(client.limitHost('mirror.example', 'patch-history'), {inFlight: 2, gapMs: 250});
+  assert.deepEqual(client.limitHost('mirror.example', 'nonsense'), {inFlight: 2, gapMs: 250});
+  assert.deepEqual(client.limitHost('mirror.example', undefined), {inFlight: 2, gapMs: 250});
+  assert.deepEqual(client.limits().hosts, {});
+  for (let i = 1; i <= 4; i++) outcome(client.get(`https://mirror.example/${i}`));
+  await clock.advance(249);
+  assert.equal(calls.length, 1);
+  await clock.advance(1);
+  assert.equal(calls.length, 2);
+  await clock.advance(5000);
+  assert.equal(calls.length, 2);
+  // a listed host given a class that is not its own: nothing either
+  assert.deepEqual(client.limitHost(PROSPERO, 'cdn'), {inFlight: 2, gapMs: 250});
+  assert.deepEqual(client.limits().hosts, {});
+  const custom = setup({maxInFlight: 4, maxPerHost: 1, hostStartGapMs: 900}).client;
+  assert.deepEqual(custom.limitHost('mirror.example', 'cdn'), {inFlight: 1, gapMs: 900});
+  assert.deepEqual(custom.limits(), {maxInFlight: 4, perHost: {inFlight: 1, gapMs: 900}, hosts: {}});
+});
+
+test('a CDN host with a long queue does not starve a default host, nor the other way round', async () => {
+  for (const cdnFirst of [true, false]) {
+    const clock = createFakeClock();
+    const net = autoNet(clock, () => 500);
+    const client = createHttpClient({request: net.request, now: clock.now, setTimeout: clock.setTimeout, clearTimeout: clock.clearTimeout});
+    client.limitHost(CDN, 'cdn');
+    const cdn = () => { for (let i = 0; i < 60; i++) outcome(client.get(`https://${CDN}/${i}`)); };
+    const plain = () => { for (const host of ['a', 'b', 'c']) for (let i = 0; i < 10; i++) outcome(client.get(`https://${host}.example/${i}`)); };
+    if (cdnFirst) { cdn(); plain(); } else { plain(); cdn(); }
+    await clock.advance(60000);
+    assert.equal(net.starts.length, 90);
+    assert.ok(net.peak <= 8);
+    assert.ok(net.peakPerHost.get(CDN) <= 6);
+    // whoever queued first, the other kind keeps going: never longer between two of its starts than
+    // its own request and gap
+    for (const host of ['a.example', 'b.example', 'c.example']) {
+      assert.ok(net.peakPerHost.get(host) <= 2, host);
+      const starts = net.startsOf(host);
+      for (let i = 1; i < starts.length; i++) assert.ok(starts[i] - starts[i - 1] <= 1000, `${host}: ${starts[i - 1]} then ${starts[i]}, cdn first: ${cdnFirst}`);
+    }
+    const cdnStarts = net.startsOf(CDN);
+    for (let i = 1; i < cdnStarts.length; i++) assert.ok(cdnStarts[i] - cdnStarts[i - 1] <= 1000, `cdn: ${cdnStarts[i - 1]} then ${cdnStarts[i]}, cdn first: ${cdnFirst}`);
+  }
+});
+
+test('a host class gives way to a pace and to a slow-down; resetRun takes the class back', async () => {
+  const {clock, calls, client} = setup();
+  const SITE = 'orbispatches.com';
+  client.pace(SITE, 1000);
+  assert.deepEqual(client.limitHost(SITE, 'patch-history'), {inFlight: 1, gapMs: 1000}, 'the pace is what holds');
+  client.limitHost(CDN, 'cdn');
+  for (let i = 1; i <= 3; i++) outcome(client.get(`https://${SITE}/${i}`));
+  outcome(client.get(`https://${CDN}/1`));
+  await clock.advance(0);
+  calls[1].resolve(response(429, '')); // the CDN asks to slow down
+  await clock.advance(0);
+  for (let i = 2; i <= 4; i++) outcome(client.get(`https://${CDN}/${i}`));
+  await clock.advance(999);
+  // the paced host: one at a time; the slowed host: one at a time, a second after the last answer
+  assert.deepEqual(calls.map(call => call.url), [`https://${SITE}/1`, `https://${CDN}/1`]);
+  await clock.advance(1);
+  assert.deepEqual(calls.slice(2).map(call => call.url), [`https://${CDN}/2`]);
+  await clock.advance(5000);
+  assert.equal(calls.length, 3);
+  assert.deepEqual(client.limits().hosts, {[SITE]: {inFlight: 1, gapMs: 1000}, [CDN]: {inFlight: 6, gapMs: 50}});
+
+  client.resetRun();
+  assert.deepEqual(client.limits().hosts, {[SITE]: {inFlight: 1, gapMs: 1000}}, 'the pace stays over runs, the class does not');
+  calls[0].resolve(response());
+  calls[2].resolve(response());
+  await clock.advance(0);
+  const before = calls.length;
+  for (let i = 1; i <= 3; i++) outcome(client.get(`https://${PROSPERO}/${i}`));
+  client.limitHost(PROSPERO, 'patch-history');
+  await clock.advance(0);
+  assert.equal(calls.slice(before).filter(call => call.url.startsWith(`https://${PROSPERO}`)).length, 1);
+  await clock.advance(150);
+  assert.equal(calls.slice(before).filter(call => call.url.startsWith(`https://${PROSPERO}`)).length, 2);
+});
+
+test('limits: the width over all hosts, the ordinary per-host limits, and the hosts with a class or a pace', () => {
+  const {client} = setup();
+  client.limitHost(CDN, 'cdn');
+  client.limitHost('orbispatches.com', 'patch-history');
+  client.limitHost('mirror.example', 'cdn');
+  client.pace('www.superpsx.com', 1000);
+  assert.deepEqual(client.limits(), {
+    maxInFlight: 8,
+    perHost: {inFlight: 2, gapMs: 250},
+    hosts: {[CDN]: {inFlight: 6, gapMs: 50}, 'orbispatches.com': {inFlight: 3, gapMs: 150}, 'www.superpsx.com': {inFlight: 1, gapMs: 1000}},
+  });
+});
+
+test('limitHost while the native queue is full: nothing starts before the pause is over, on any host', async () => {
+  const clock = createFakeClock();
+  const net = fakeRequest();
+  let full = true;
+  const request = (url, options) => {
+    if (full) {
+      full = false;
+      throw new Error('download/request queue is full (8 tasks)');
+    }
+    return net.request(url, options);
+  };
+  const client = createHttpClient({request, now: clock.now, setTimeout: clock.setTimeout, clearTimeout: clock.clearTimeout});
+  client.limitHost(CDN, 'cdn');
+  for (let i = 1; i <= 4; i++) outcome(client.get(`https://${CDN}/${i}`));
+  await clock.advance(1999);
+  assert.equal(net.calls.length, 0);
+  await clock.advance(1);
+  assert.equal(net.calls.length, 1);
+  await clock.advance(150);
+  assert.equal(net.calls.length, 4);
 });

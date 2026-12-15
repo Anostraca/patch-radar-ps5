@@ -5,6 +5,13 @@
 set -euo pipefail
 
 T=${PATCH_RADAR_TOOLCHAIN:-$HOME/.cache/patch-radar}
+# Absolute, since the library builds below change directory; no whitespace, which curl's configure
+# cannot take in a path.
+case $T in /*) ;; *) T=$PWD/$T ;; esac
+case $T in *[[:space:]]*)
+  echo "setup-toolchain: the toolchain folder must not contain whitespace: '$T' (set PATCH_RADAR_TOOLCHAIN)" >&2
+  exit 1 ;;
+esac
 R=$T/ps5-react
 D=$R/.deps
 
@@ -93,6 +100,132 @@ if [ ! -f "$D/$BUILTINS_NAME" ]; then
     || { rm -f "$D/$BUILTINS_NAME.tmp"; die "cannot extract $D/$BUILTINS_NAME from compiler-rt-18.deb"; }
   [ -s "$D/$BUILTINS_NAME.tmp" ] || { rm -f "$D/$BUILTINS_NAME.tmp"; die "empty $D/$BUILTINS_NAME"; }
   mv "$D/$BUILTINS_NAME.tmp" "$D/$BUILTINS_NAME"
+fi
+
+# --- HTTP/2 libraries: libnghttp2.a and a libcurl.a built with it, under $T/http2 --------------
+# The framework links the pinned pacbrew libcurl.a, which has no HTTP/2, and one source site answers
+# every HTTP/1.1 request with 403. This builds libnghttp2 (library only) and the SAME curl version with
+# the options of the pacbrew recipe (ps5-payload-dev/pacbrew-repo v0.40.2, curl/PKGBUILD) plus nghttp2,
+# cross-compiled with the framework's payload SDK. OpenSSL, zlib, zstd and libpsl come from the pinned
+# pacbrew archive the framework itself links (its sha256 in dependencies.lock.json), so curl is built
+# against the very libraries it is linked with. The results go to $H2/out, and the http2 patch below
+# points the PS5 link at them. Under $D this step only adds the framework's own pinned downloads when
+# they are missing (sdk.zip and its sdk/ folder, network-ports.tar.gz), as the framework's build would.
+# Skipped when $H2/out/.complete names the same inputs (recipe revision, both tarballs, the pacbrew
+# archive, the SDK, the LLVM major version) and both libraries still hash to the values it recorded;
+# anything else rebuilds in a fresh directory. scripts/build.sh reads H2_RECIPE, NGHTTP2_SHA256 and
+# CURL_SHA256 from this file. Bump H2_RECIPE whenever the configure or CMake options below change.
+H2=$T/http2
+H2_RECIPE=1
+NGHTTP2_VERSION=1.71.0
+NGHTTP2_URL=https://github.com/nghttp2/nghttp2/releases/download/v$NGHTTP2_VERSION/nghttp2-$NGHTTP2_VERSION.tar.xz
+NGHTTP2_SHA256=c0f55121d88650e4b9227aec28cebaf664d2417ca60fe70be0f8d38829f52116
+CURL_VERSION=8.18.0
+CURL_URL=https://github.com/curl/curl/releases/download/curl-${CURL_VERSION//./_}/curl-$CURL_VERSION.tar.xz
+CURL_SHA256=40df79166e74aa20149365e11ee4c798a46ad57c34e4f68fd13100e2c9a91946
+PS5_SDK=$D/sdk/ps5-payload-sdk
+PORTS_ARCHIVE=$D/network-ports.tar.gz
+LLVM_BIN=${PS5_LLVM:-/opt/homebrew/opt/llvm@18/bin}
+[ -x "$LLVM_BIN/llvm-config" ] || die "http2 libraries: LLVM 18 not found at $LLVM_BIN (set PS5_LLVM, as for the framework's build)"
+LLVM_MAJOR=$("$LLVM_BIN/llvm-config" --version | cut -d. -f1)
+[ -n "$LLVM_MAJOR" ] || die "http2 libraries: cannot read the version of $LLVM_BIN/llvm-config"
+H2_INPUTS=$(printf '%s\n' "recipe $H2_RECIPE" "nghttp2 $NGHTTP2_VERSION $NGHTTP2_SHA256" \
+  "curl $CURL_VERSION $CURL_SHA256" "ports $(lock_value networkPorts.sha256)" "sdk $(lock_value sdk.sha256)" \
+  "llvm $LLVM_MAJOR")
+h2_built() {
+  local stamp=$H2/out/.complete lib
+  [ -f "$stamp" ] && [ "$(head -n 6 "$stamp")" = "$H2_INPUTS" ] || return 1
+  for lib in libcurl.a libnghttp2.a; do
+    [ -f "$H2/out/lib/$lib" ] && grep -qxF "$lib $(sha256_of "$H2/out/lib/$lib")" "$stamp" || return 1
+  done
+}
+if ! h2_built; then
+  need make
+  need cmake
+  # The SDK and the pacbrew archive are the framework's own pinned downloads; a fresh checkout gets
+  # them here, exactly as its build would (same URL, same sha256, same place). Both are checked
+  # against dependencies.lock.json before anything in them is used.
+  if [ ! -x "$PS5_SDK/bin/prospero-lld" ]; then
+    need unzip
+    [ -f "$D/sdk.zip" ] || download "$(lock_value sdk.url)" "$D/sdk.zip" "$(lock_value sdk.sha256)"
+    [ "$(sha256_of "$D/sdk.zip")" = "$(lock_value sdk.sha256)" ] \
+      || die "http2 libraries: $D/sdk.zip does not match the sha256 in dependencies.lock.json"
+    unzip -q -o "$D/sdk.zip" -d "$D/sdk" || die "cannot unpack $D/sdk.zip"
+    chmod +x "$PS5_SDK"/bin/*
+    [ -x "$PS5_SDK/bin/prospero-lld" ] || die "http2 libraries: $D/sdk.zip has an unexpected layout"
+  fi
+  [ -f "$PORTS_ARCHIVE" ] || download "$(lock_value networkPorts.url)" "$PORTS_ARCHIVE" "$(lock_value networkPorts.sha256)"
+  [ "$(sha256_of "$PORTS_ARCHIVE")" = "$(lock_value networkPorts.sha256)" ] \
+    || die "http2 libraries: $PORTS_ARCHIVE does not match the sha256 in dependencies.lock.json"
+
+  # Each tarball is checked before anything in it is read, on every build (not only when fetched).
+  mkdir -p "$H2/downloads"
+  for item in "nghttp2-$NGHTTP2_VERSION.tar.xz $NGHTTP2_URL $NGHTTP2_SHA256" "curl-$CURL_VERSION.tar.xz $CURL_URL $CURL_SHA256"; do
+    read -r name url sum <<<"$item"
+    [ -f "$H2/downloads/$name" ] || download "$url" "$H2/downloads/$name" "$sum"
+    [ "$(sha256_of "$H2/downloads/$name")" = "$sum" ] || die "http2 libraries: sha256 mismatch for $H2/downloads/$name"
+  done
+
+  echo "building libnghttp2 $NGHTTP2_VERSION and libcurl $CURL_VERSION with HTTP/2 (log: $H2/build/*.log)"
+  rm -rf "$H2/build" "$H2/out.tmp"
+  mkdir -p "$H2/build/deps" "$H2/out.tmp/lib"
+  B=$H2/build
+  tar -xJf "$H2/downloads/nghttp2-$NGHTTP2_VERSION.tar.xz" -C "$B" || die "cannot unpack nghttp2-$NGHTTP2_VERSION.tar.xz"
+  tar -xJf "$H2/downloads/curl-$CURL_VERSION.tar.xz" -C "$B" || die "cannot unpack curl-$CURL_VERSION.tar.xz"
+  HB=opt/ps5-payload-sdk/target/user/homebrew
+  tar -xzf "$PORTS_ARCHIVE" -C "$B/deps" --strip-components 5 \
+    "$HB/include/openssl" "$HB/include/zlib.h" "$HB/include/zconf.h" "$HB/include/zstd.h" "$HB/include/zstd_errors.h" \
+    "$HB/include/zdict.h" "$HB/include/libpsl.h" \
+    "$HB/lib/libssl.a" "$HB/lib/libcrypto.a" "$HB/lib/libz.a" "$HB/lib/libzstd.a" "$HB/lib/libpsl.a" \
+    || die "http2 libraries: cannot extract OpenSSL, zlib, zstd and libpsl from $PORTS_ARCHIVE"
+  # The SDK's wrappers find LLVM through LLVM_CONFIG. Its prospero.sh is not sourced: it exports
+  # DESTDIR=<SDK>/target, and nothing may be installed into the SDK. Compiler and linker settings of
+  # the caller's environment are dropped, so only the paths given here reach the builds.
+  (
+    unset DESTDIR CFLAGS CXXFLAGS CPPFLAGS LDFLAGS LIBS CPATH C_INCLUDE_PATH CPLUS_INCLUDE_PATH \
+      OBJC_INCLUDE_PATH LIBRARY_PATH
+    export LLVM_CONFIG=$LLVM_BIN/llvm-config
+    # libnghttp2 only: no applications, examples, tests, documentation or optional libraries.
+    "$PS5_SDK/bin/prospero-cmake" -S "$B/nghttp2-$NGHTTP2_VERSION" -B "$B/nghttp2-build" \
+      -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$B/nghttp2" -DCMAKE_INSTALL_LIBDIR=lib \
+      -DCMAKE_VERBOSE_MAKEFILE=OFF -DENABLE_LIB_ONLY=ON -DBUILD_SHARED_LIBS=OFF -DBUILD_STATIC_LIBS=ON \
+      -DENABLE_DOC=OFF -DBUILD_TESTING=OFF -DENABLE_FAILMALLOC=OFF -DENABLE_HTTP3=OFF \
+      -DWITH_LIBXML2=OFF -DWITH_JEMALLOC=OFF >"$B/nghttp2-configure.log" 2>&1 || exit 11
+    cmake --build "$B/nghttp2-build" -j 6 >"$B/nghttp2-build.log" 2>&1 || exit 12
+    cmake --install "$B/nghttp2-build" >"$B/nghttp2-install.log" 2>&1 || exit 13
+    # The pacbrew recipe's configure line (curl-config --configure of the pinned libcurl.a) plus
+    # nghttp2. Its other steps are left out: autoreconf (the release tarball ships its configure),
+    # the curl tool's xattr edit and the CA bundle fetch (only the library is built here; the title
+    # passes its own CA file). Paths are given explicitly and pkg-config is turned off, so nothing of
+    # the host can be picked up; the features match the pinned build (alt-svc AsynchDNS HSTS
+    # HTTPS-proxy IPv6 Largefile libz NTLM PSL SSL threadsafe TLS-SRP UnixSockets zstd) plus HTTP2.
+    cd "$B/curl-$CURL_VERSION" || exit 14
+    ./configure --prefix=/user/homebrew --host=x86_64-pc-freebsd \
+      --enable-static --disable-shared --with-openssl="$B/deps" \
+      --with-ca-bundle=/user/homebrew/etc/ca-bundle.crt --disable-docs \
+      --with-zlib="$B/deps" --with-zstd="$B/deps" --with-libpsl="$B/deps" --with-nghttp2="$B/nghttp2" \
+      CC="$PS5_SDK/bin/prospero-clang" AR="$PS5_SDK/bin/prospero-ar" RANLIB="$PS5_SDK/bin/prospero-ranlib" \
+      NM="$PS5_SDK/bin/prospero-nm" STRIP="$PS5_SDK/bin/prospero-strip" PKG_CONFIG=false \
+      >"$B/curl-configure.log" 2>&1 || exit 15
+    make -C lib -j 6 libcurl.la >"$B/curl-build.log" 2>&1 || exit 16
+  ) || die "http2 libraries: the build failed (exit $?, 11-13 nghttp2, 15-16 curl); see the logs in $B"
+  # curl's configure drops a library it cannot use with only a warning: each one must be in.
+  for feature in USE_NGHTTP2 USE_OPENSSL HAVE_LIBZ HAVE_ZSTD USE_LIBPSL USE_THREADS_POSIX; do
+    grep -qx "#define $feature 1" "$B/curl-$CURL_VERSION/lib/curl_config.h" \
+      || die "http2 libraries: curl was configured without $feature; see $B/curl-configure.log"
+  done
+  cp "$B/nghttp2/lib/libnghttp2.a" "$B/curl-$CURL_VERSION/lib/.libs/libcurl.a" "$H2/out.tmp/lib/" \
+    || die "http2 libraries: the built libraries are missing in $B"
+  # nghttp2's MIT license asks that its notice travel with the binary; the http2 patch copies it into
+  # the title's notices (curl's is there already, from the framework's pacbrew notices).
+  cp "$B/nghttp2-$NGHTTP2_VERSION/COPYING" "$H2/out.tmp/nghttp2-COPYING" \
+    || die "http2 libraries: $B/nghttp2-$NGHTTP2_VERSION/COPYING is missing"
+  { printf '%s\n' "$H2_INPUTS"
+    for lib in libcurl.a libnghttp2.a; do printf '%s %s\n' "$lib" "$(sha256_of "$H2/out.tmp/lib/$lib")"; done
+  } > "$H2/out.tmp/.complete"
+  rm -rf "$H2/out" && mv "$H2/out.tmp" "$H2/out"
+  rm -rf "$B"
+  h2_built || die "http2 libraries: $H2/out does not match its stamp after the build"
 fi
 
 # --- data-root patch: the framework writes its cache and app.log under /data/patch-radar ---
@@ -777,6 +910,85 @@ PERL
   grep -qF "$STATS_MARKER" "$POOL_FILE" || die "request-pool stats patch: $POOL_FILE is still unpatched"
 fi
 
+# --- request-pool size patch: the pool's width is one constant, REQUEST_POOL_SIZE members ----------
+# The two patches above make four members (four in several places). This turns that into one
+# constant, request_pool_size, and the stats line into one that prints any number of members. The
+# size matches the JS client's total width, so a request it sends never waits for a member. A
+# checkout patched by this step for another size gets the new number in place; one with the
+# four-member code is upgraded; anything else stops the setup with the file left as it was.
+# scripts/build.sh reads REQUEST_POOL_SIZE from this file.
+REQUEST_POOL_SIZE=8
+SIZE_MARKER='updates-helper: request pool size'
+SIZE_LINE="constexpr std::size_t request_pool_size = $REQUEST_POOL_SIZE; // $SIZE_MARKER."
+if ! grep -qxF "$SIZE_LINE" "$POOL_FILE" 2>/dev/null; then
+  perl - "$POOL_FILE" "$REQUEST_POOL_SIZE" "$SIZE_MARKER" <<'PERL' || die "request-pool size patch: neither the four-member pool of the request-pool patches nor an earlier size line was found exactly once in $POOL_FILE (framework changed); the file was left as it was"
+my ($file, $size, $marker) = @ARGV;
+local $/;
+open(my $in, '<', $file) or die "cannot read $file\n";
+my $source = <$in>;
+close $in;
+my $line = "constexpr std::size_t request_pool_size = $size; // $marker.";
+
+my @found;
+while ($source =~ /^constexpr std::size_t request_pool_size = (\d+); \/\/ \Q$marker\E\.$/mg) {
+  push @found, [$-[0], $+[0] - $-[0]];
+}
+if (@found) {
+  # Patched before for another size: only the number changes.
+  exit 3 if @found != 1;
+  substr($source, $found[0][0], $found[0][1]) = $line;
+} else {
+  my @edits;
+  # 1. std::index_sequence, for building the pool at any size.
+  push @edits, ["#include <unistd.h>\n", "#include <unistd.h>\n#include <utility> // $marker (std::index_sequence)\n"];
+  # 2. The constant, ahead of the stats that count per member.
+  my $stats_anchor = "// updates-helper: request pool stats. What the pool members did, for the log: how many requests each\n";
+  push @edits, [$stats_anchor, <<"CPP" . $stats_anchor];
+// $marker. How many request services (pool members) run the tasks answered in memory,
+// each with a network thread, a curl multi handle and a connection cache of its own. As wide as the
+// app's JS client is in total, so a request it sends never waits here for a member.
+$line
+
+CPP
+  # 3. The stats count one entry per member.
+  push @edits, ["  std::array<unsigned, 4> served{};\n", "  std::array<unsigned, request_pool_size> served{};\n"];
+  # 4. The stats line prints however many members there are.
+  push @edits, [qq{  std::snprintf(line, size,\n    "request pool: served %u/%u/%u/%u, peak overlap %u, }, <<"CPP" . qq{  std::snprintf(line, size,\n    "request pool: served %s, peak overlap %u, }];
+  // $marker. "a/b/c/...": the requests each member served, at most 11 characters a member.
+  char served[request_pool_size * 11 + 1] = "";
+  for (std::size_t i = 0, used = 0; i < s.served.size(); ++i)
+    used += static_cast<std::size_t>(std::snprintf(served + used, sizeof served - used, "%s%u", i ? "/" : "", s.served[i]));
+CPP
+  push @edits, ["    s.served[0], s.served[1], s.served[2], s.served[3], s.peak, s.requests,\n", "    served, s.peak, s.requests,\n"];
+  # 5. The pool itself, request_pool_size members (a Service can be neither copied nor moved).
+  push @edits, [<<'CPP', <<"CPP"];
+// updates-helper: request pool. Four of them, each with a network thread of its own, so four tasks
+// answered in memory run at once instead of one after another.
+std::array<Service, 4> requests{Service{false}, Service{false}, Service{false}, Service{false}};
+CPP
+// updates-helper: request pool. request_pool_size of them, each with a network thread of its own, so
+// that many tasks answered in memory run at once instead of one after another.
+// $marker. Built in place for any size: a Service can be neither copied nor moved.
+template <std::size_t... Member> std::array<Service, sizeof...(Member)> make_request_pool(std::index_sequence<Member...>) {
+  return {((void)Member, Service{false})...};
+}
+std::array<Service, request_pool_size> requests = make_request_pool(std::make_index_sequence<request_pool_size>{});
+CPP
+  for my $edit (@edits) {
+    my ($old, $new) = @$edit;
+    my $at = index($source, $old);
+    exit 3 if $at < 0 || index($source, $old, $at + 1) >= 0;
+    substr($source, $at, length $old) = $new;
+  }
+}
+open(my $out, '>', "$file.patching") or die "cannot write $file.patching\n";
+print $out $source;
+close $out or die "cannot write $file.patching\n";
+rename("$file.patching", $file) or die "cannot replace $file\n";
+PERL
+  grep -qxF "$SIZE_LINE" "$POOL_FILE" || die "request-pool size patch: $POOL_FILE does not set $REQUEST_POOL_SIZE members after patching"
+fi
+
 # --- sound-loop patch (v2): Sound.loop(name, {volume}) and Sound.stopLoop() for menu music -------
 # The framework plays only short one-shot WAVs (at most 10 s, no loop, no stop). This adds a looping
 # clip on the mixer's two music streams ("decks"): a feeder thread of its own keeps about 5.5 s of the
@@ -1227,6 +1439,122 @@ rename("$file.patching", $file) or die "cannot replace $file\n";
 PERL
   grep -qF "set(CURLOPT_USERAGENT, \"$CLIENT_NAME\"); // $CLIENT_MARKER." "$CLIENT_FILE" \
     || die "client-name patch: $CLIENT_FILE does not name $CLIENT_NAME after patching"
+fi
+
+# --- http2 patch (v2): the title speaks HTTP/2 (ALPN over TLS) and links the HTTP/2 libraries -------
+# One source site answers every HTTP/1.1 request with 403 and HTTP/2 with 200. The PS5 link takes
+# libcurl.a and libnghttp2.a from $H2/out (built above) instead of the pinned libcurl.a without HTTP/2;
+# the other network libraries stay the pinned ones. Every request, image load and ranged fetch of the
+# framework asks for HTTP/2 (they share one transport setup); downloads to disk stay on HTTP/1.1 (see
+# the comment in the patched source). The desktop preview links the Mac's own libcurl (CMake) and is
+# not touched.
+# v2: a libcurl without HTTP/2 does not fall back by itself: curl_easy_setopt refuses
+# CURL_HTTP_VERSION_2TLS (CURLE_UNSUPPORTED_PROTOCOL), and the transport setup would then fail every
+# request. The patched source asks for HTTP/1.1 instead when that call is refused. A network.cpp with
+# the first version of this patch is upgraded in place; build_ps5.py is the same in both versions.
+# Applied once per file (marker comment); every piece of source it replaces must be there exactly
+# once, as the framework's or as the first version wrote it, or no file is written.
+HTTP2_FILES=(tools/build_ps5.py native/shared/network.cpp)
+HTTP2_MARKERS=('updates-helper: http2' 'updates-helper: http2 v2')
+http2_patched() {
+  local i
+  for i in 0 1; do grep -qF "${HTTP2_MARKERS[$i]}" "$R/${HTTP2_FILES[$i]}" 2>/dev/null || return 1; done
+}
+if ! http2_patched; then
+  for f in "${HTTP2_FILES[@]}"; do [ -f "$R/$f" ] || die "http2 patch: $R/$f is missing (framework changed)"; done
+  perl - "$R" "${HTTP2_FILES[@]}" "${HTTP2_MARKERS[@]}" <<'PERL' || die "http2 patch: the expected lines were not found in ${HTTP2_FILES[*]} (framework changed); the files were left as they were"
+my ($root, $build_rel, $network_rel, $build_marker, $network_marker) = @ARGV;
+my %markers = ($build_rel => $build_marker, $network_rel => $network_marker);
+# file => list of edits; an edit is a list of [text to replace, replacement], the first found is used.
+my %edits;
+
+# --- tools/build_ps5.py: link the HTTP/2 libraries, ship nghttp2's notice ---
+my $link_old = <<'PY';
+    network_libs = [network_ports / "lib" / name for name in ("libcurl.a", "libssl.a", "libcrypto.a", "libz.a", "libzstd.a", "libpsl.a")] if network_ports else []
+PY
+my $link_new = <<'PY';
+    # updates-helper: http2. libcurl with HTTP/2 and libnghttp2, built by Patch Radar's setup-toolchain.sh
+    # next to this checkout (<toolchain>/http2/out), instead of the pinned libcurl.a, which has no HTTP/2.
+    http2 = ROOT.parent / "http2/out"
+    network_libs = [http2 / "lib/libcurl.a", http2 / "lib/libnghttp2.a",
+                    *[network_ports / "lib" / name for name in ("libssl.a", "libcrypto.a", "libz.a", "libzstd.a", "libpsl.a")]] if network_ports else []
+    if any(not path.is_file() for path in network_libs):
+        raise RuntimeError(f"HTTP/2 libraries missing in {http2}: run Patch Radar's scripts/setup-toolchain.sh")
+PY
+my $notice_old = <<'PY';
+    copy_notices(compatibility_client, notices / "networking")
+PY
+my $notice_new = $notice_old . <<'PY';
+    if network_ports:  # updates-helper: http2. nghttp2 (MIT) is linked as well.
+        shutil.copy2(ROOT.parent / "http2/out/nghttp2-COPYING", notices / "networking/nghttp2-LICENSE")
+PY
+$edits{$build_rel} = [[[$link_old, $link_new]], [[$notice_old, $notice_new]]];
+
+# --- native/shared/network.cpp: HTTP/2 by ALPN, HTTP/1.1 where curl has no HTTP/2; downloads to disk on HTTP/1.1 ---
+my $version_old = <<'CPP';
+  set(CURLOPT_HTTP_VERSION, static_cast<long>(CURL_HTTP_VERSION_1_1));
+CPP
+my $version_first = <<'CPP';
+  // updates-helper: http2. HTTP/2 when the server offers it in the TLS handshake (ALPN), HTTP/1.1
+  // otherwise and over plain http. No window option is set: curl grants a stream up to 10 MiB, but it
+  // keeps in the heap only what a paused transfer has not taken yet, and requests answered in memory
+  // never pause (an answer over maxBytes ends the transfer). Downloads to disk do pause, so they stay
+  // on HTTP/1.1 (Service::configure).
+  set(CURLOPT_HTTP_VERSION, static_cast<long>(CURL_HTTP_VERSION_2TLS));
+CPP
+my $version_new = <<'CPP';
+  // updates-helper: http2 v2. HTTP/2 when the server offers it in the TLS handshake (ALPN), HTTP/1.1
+  // otherwise and over plain http. A libcurl built without HTTP/2 refuses CURL_HTTP_VERSION_2TLS
+  // (CURLE_UNSUPPORTED_PROTOCOL) instead of falling back, so that refusal is not counted as a failure
+  // and HTTP/1.1 is asked for instead; only that second call can fail the setup. No window option is
+  // set: curl grants a stream up to 10 MiB, but it keeps in the heap only what a paused transfer has
+  // not taken yet, and requests answered in memory never pause (an answer over maxBytes ends the
+  // transfer). Downloads to disk do pause, so they stay on HTTP/1.1 (Service::configure).
+  if (curl_easy_setopt(curl, CURLOPT_HTTP_VERSION, static_cast<long>(CURL_HTTP_VERSION_2TLS)) != CURLE_OK)
+    set(CURLOPT_HTTP_VERSION, static_cast<long>(CURL_HTTP_VERSION_1_1));
+CPP
+my $files_old = <<'CPP';
+  if (!configure_transport(t.curl, url, job.request.follow_redirects && job.request.headers.empty())) ok = false;
+CPP
+my $files_new = $files_old . <<'CPP';
+  // updates-helper: http2. A download to disk pauses its transfer while no block is free. Over HTTP/2
+  // curl then closes the stream's window, but what the server was already granted (up to 10 MiB a
+  // stream, and 64 transfers may share one connection) still arrives and waits in the heap; over
+  // HTTP/1.1 it waits in the socket. So the download service keeps HTTP/1.1, as the framework had it.
+  if (files_) set(CURLOPT_HTTP_VERSION, static_cast<long>(CURL_HTTP_VERSION_1_1));
+CPP
+# The first version wrote the same download line: it stays as it is.
+$edits{$network_rel} = [[[$version_first, $version_new], [$version_old, $version_new]],
+                        [[$files_new, $files_new], [$files_old, $files_new]]];
+
+# Each file that lacks its marker is patched; all are written or none.
+my %patched;
+for my $rel ($build_rel, $network_rel) {
+  local $/;
+  open(my $in, '<', "$root/$rel") or die "cannot read $root/$rel\n";
+  my $text = <$in>;
+  close $in;
+  next if index($text, $markers{$rel}) >= 0;
+  for my $edit (@{$edits{$rel}}) {
+    my ($found) = grep { index($text, $_->[0]) >= 0 } @$edit;
+    exit 3 unless $found;
+    my ($old, $new) = @$found;
+    my $at = index($text, $old);
+    exit 3 if index($text, $old, $at + 1) >= 0;
+    substr($text, $at, length $old) = $new;
+  }
+  $patched{"$root/$rel"} = $text;
+}
+for my $file (sort keys %patched) {
+  open(my $out, '>', "$file.patching") or die "cannot write $file.patching\n";
+  print $out $patched{$file};
+  close $out or die "cannot write $file.patching\n";
+}
+for my $file (sort keys %patched) {
+  rename("$file.patching", $file) or die "cannot replace $file\n";
+}
+PERL
+  http2_patched || die "http2 patch: ${HTTP2_FILES[*]} in $R are still not at v2"
 fi
 
 # --- Python venv (3.12, from mise) ----------------------------------------------------

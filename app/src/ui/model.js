@@ -332,20 +332,23 @@ export function focusAfter(rowIds, removed, focusedId) {
 
 /**
  * The header's word for a refresh in progress. `progress` is {done, total} with `phase: 'scan'`
- * while the installed games are read again (in titles), else of the run (in jobs); null between runs.
+ * while the installed games are read again (in titles), else of the run (in jobs, notes not
+ * counted); {phase: 'notes'} when only the notes of the run are still on their way; null between runs.
  */
 export function progressLabel(progress) {
   if (progress === null || typeof progress !== 'object') return null;
+  if (progress.phase === 'notes') return 'LOADING NOTES';
   return `${progress.phase === 'scan' ? 'SCANNING' : 'REFRESHING'} ${progress.done}/${progress.total}`;
 }
 
 /**
  * How much of a refresh run is done, 0 to 1, for the bar under the header. `progress` is
- * {done, total} in jobs, or null between runs. Null: no bar (no run, a run without jobs, or the
- * short phase before the run in which the installed games are read again).
+ * {done, total} in jobs, or null between runs. Null: no bar (no run, a run without jobs, the
+ * short phase before the run in which the installed games are read again, or the notes that come
+ * in after the rest of the run is through).
  */
 export function progressFraction(progress) {
-  if (progress === null || typeof progress !== 'object' || progress.phase === 'scan') return null;
+  if (progress === null || typeof progress !== 'object' || progress.phase === 'scan' || progress.phase === 'notes') return null;
   const {done, total} = progress;
   if (typeof total !== 'number' || !Number.isFinite(total) || total <= 0) return null;
   if (typeof done !== 'number' || !(done > 0)) return 0;
@@ -504,6 +507,10 @@ export function buildDebug({
       // The run fell back to one request at a time; and the client's timing figures (host names only).
       serial: run.serial === true,
       net: run.net && typeof run.net === 'object' ? run.net : null,
+      // When the part of the run other than the notes was through (the bar went), and the client's
+      // limits: requests at once over all hosts and per host (host names only).
+      mainDoneAt: typeof run.mainDoneAt === 'number' ? run.mainDoneAt : null,
+      limits: run.limits && typeof run.limits === 'object' ? run.limits : null,
     },
   };
   record.lastScan = scan && {

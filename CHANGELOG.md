@@ -1,5 +1,20 @@
 # Changelog
 
+## 01.000.002
+
+- Requests use HTTP/2 where a site offers it, and HTTP/1.1 otherwise. The console build now
+  carries libnghttp2 and a libcurl built with it.
+- Correction to 01.000.001: the `dlpsgame` source did not work again on the console. The site
+  also refuses HTTP/1.1, which was all the console build spoke.
+- Faster refresh: up to eight requests at once instead of four, with a limit per host (the
+  `overdrive` list's host up to six, the two patch-history sites three, every other site two).
+  `superpsx` keeps its one request a second.
+- The progress bar covers games and official versions only. Patch notes keep loading in the
+  background, shown as `LOADING NOTES`; a new refresh waits until they are through.
+- Menu music reworked: the old track is softer, two new tracks joined it, and the three play
+  in rotation, a few minutes each, starting with a random one.
+- The app's version is shown in the bottom right corner.
+
 ## 01.000.001
 
 - The `dlpsgame` source works again: the app now tells the sites it asks its own name,

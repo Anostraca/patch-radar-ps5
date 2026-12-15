@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // HTTP client over an injected `request` (Http.request on the console).
-// The native layer runs a few requests at a time, throws when more than 8 wait, and a blocked
-// host can hang for close to a minute. So callers queue here, one queue per host: at most
+// The native layer runs MAX_IN_FLIGHT requests at a time, throws when more than 8 wait, and a
+// blocked host can hang for close to a minute. So callers queue here, one queue per host: at most
 // maxInFlight requests under way over all hosts and maxPerHost on one host, hostStartGapMs between
 // two starts on one host, a give-up timer with abort, and a host that failed once is skipped for
 // the rest of the run. When a slot is free the oldest waiting request of a host that may start
@@ -11,6 +11,14 @@
 // slowGapMs after the previous one ended. When `request` throws instead of starting (the native
 // queue is full), nothing is started for abortSettleMs and that request is tried again: the host
 // had no part in it.
+//
+// A host can be given other limits for the run (limitHost): one of the classes in HOST_CLASSES,
+// named by the adapter that asks it (its hostClass), so the numbers live here and not with the
+// sites. A CDN takes many requests at once and close together, a site that answers from a
+// database a few; every other host keeps maxPerHost and hostStartGapMs. A class holds only for the
+// hosts on its own list (the exact name): a source whose address was changed to another site gets
+// the ordinary limits there, and so does every other source on that site. A host that is slowed or
+// has a pace of its own keeps that, whatever its class.
 //
 // The native layer may work off what it is given one request at a time, whatever it was built to
 // do: then a request waits behind the others and gets no answer in time through no fault of its
@@ -95,14 +103,41 @@ function hostAnswered(error) {
 const START_RETRIES = 2; // more tries for a request that `request` refused to start
 const SLOW_DOWN_STATUS = [429, 503];
 
+/** Requests under way at once over all hosts: as many as the native layer's pool runs. */
+export const MAX_IN_FLIGHT = 8;
+
+/**
+ * Per-host limits by class: requests under way at once on the host, ms between two starts, and the
+ * hosts the class holds for (lowercase, exact names; one class per host). `default` is every other
+ * host (the client's maxPerHost and hostStartGapMs).
+ */
+export const HOST_CLASSES = Object.freeze({
+  default: Object.freeze({inFlight: 2, gapMs: 250, hosts: Object.freeze([])}),
+  // files served from a CDN
+  cdn: Object.freeze({inFlight: 6, gapMs: 50, hosts: Object.freeze(['raw.githubusercontent.com'])}),
+  // a page and a lookup per title
+  'patch-history': Object.freeze({inFlight: 3, gapMs: 150, hosts: Object.freeze(['prosperopatches.com', 'orbispatches.com'])}),
+});
+
+/**
+ * The limits of a class for a host (a name or a URL): the class's own when the host is on its
+ * list, else the default ones (an unknown or missing class name too).
+ */
+export function hostLimits(name, host) {
+  const known = typeof name === 'string' && Object.prototype.hasOwnProperty.call(HOST_CLASSES, name);
+  return known && HOST_CLASSES[name].hosts.indexOf(hostOf(host)) >= 0 ? HOST_CLASSES[name] : HOST_CLASSES.default;
+}
+
 export function createHttpClient({
   request, now, setTimeout, clearTimeout, timeoutMs = 15000, abortSettleMs = 2000,
-  maxInFlight = 4, maxPerHost = 2, hostStartGapMs = 250, slowGapMs = 1000, pacedSettleMs = 30000,
+  maxInFlight = MAX_IN_FLIGHT, maxPerHost = HOST_CLASSES.default.inFlight, hostStartGapMs = HOST_CLASSES.default.gapMs,
+  slowGapMs = 1000, pacedSettleMs = 30000,
 }) {
   const hosts = new Map(); // name → {name, queue, inFlight, lastStart, lastEnd}
   const dead = new Set(); // hosts given up on in this run
   const slow = new Set(); // hosts that asked to slow down in this run
   const paced = new Map(); // host → ms between two starts, one request at a time; kept over runs
+  const limited = new Map(); // host → {inFlight, gapMs} of its class, for this run
   let inFlight = 0; // requests holding a native slot, the given-up ones that have not landed included
   let width = maxInFlight; // how many may hold a slot: 1 once a request got no answer among several
   let open = 0; // requests sent and neither answered, failed nor given up on
@@ -157,8 +192,11 @@ export function createHttpClient({
   function waitOf(host, t) {
     const slowed = slow.has(host.name);
     const pace = paced.get(host.name);
-    if (host.inFlight >= (slowed || pace !== undefined ? 1 : maxPerHost)) return Infinity;
-    const sinceStart = left(host.lastStart, pace === undefined ? hostStartGapMs : pace, t);
+    const own = limited.get(host.name);
+    const most = slowed || pace !== undefined ? 1 : own !== undefined ? own.inFlight : maxPerHost;
+    if (host.inFlight >= most) return Infinity;
+    const gap = pace !== undefined ? pace : own !== undefined ? own.gapMs : hostStartGapMs;
+    const sinceStart = left(host.lastStart, gap, t);
     return slowed ? Math.max(sinceStart, left(host.lastEnd, slowGapMs, t)) : sinceStart;
   }
 
@@ -392,6 +430,7 @@ export function createHttpClient({
     resetRun() {
       dead.clear();
       slow.clear();
+      limited.clear();
       width = maxInFlight;
       seen = newStats();
       busySince = now();
@@ -409,6 +448,34 @@ export function createHttpClient({
       const name = hostOf(host);
       if (typeof gapMs === 'number' && gapMs > 0 && gapMs < Infinity) paced.set(name, gapMs);
       else paced.delete(name);
+    },
+    /**
+     * For the rest of the run this host (a name or a URL) gets the limits of a class in
+     * HOST_CLASSES, when it is on that class's list; otherwise nothing changes. Returns the limits
+     * in force for the host now, {inFlight, gapMs} (a pace counts, a slow-down for the run does not).
+     */
+    limitHost(host, className) {
+      const name = hostOf(host);
+      const limits = hostLimits(className, name);
+      if (limits !== HOST_CLASSES.default) {
+        limited.set(name, {inFlight: limits.inFlight, gapMs: limits.gapMs});
+        pump();
+      }
+      const pace = paced.get(name);
+      const own = limited.get(name);
+      return pace !== undefined ? {inFlight: 1, gapMs: pace}
+        : own !== undefined ? {inFlight: own.inFlight, gapMs: own.gapMs} : {inFlight: maxPerHost, gapMs: hostStartGapMs};
+    },
+    /**
+     * The limits this client works with now, for the debug record: requests at once over all
+     * hosts, the limits of a host without a class, and the hosts with a class or a pace.
+     */
+    limits() {
+      const byHost = {};
+      const put = (name, value) => Object.defineProperty(byHost, name, {value, enumerable: true, writable: true, configurable: true});
+      limited.forEach((value, name) => put(name, {inFlight: value.inFlight, gapMs: value.gapMs}));
+      paced.forEach((gapMs, name) => put(name, {inFlight: 1, gapMs}));
+      return {maxInFlight, perHost: {inFlight: maxPerHost, gapMs: hostStartGapMs}, hosts: byHost};
     },
     /** For the rest of the run this host (a name or a URL) gets one request at a time, slowGapMs apart. */
     slowDown(host) {

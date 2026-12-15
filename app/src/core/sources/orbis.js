@@ -21,6 +21,7 @@ export const orbis = {
   type: 'orbis-history',
   mode: 'title',
   kind: 'official',
+  hostClass: 'patch-history', // a few requests at once (HOST_CLASSES in http.js)
   appliesTo(title) {
     return title.platform === 'ps4';
   },

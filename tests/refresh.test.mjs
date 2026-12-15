@@ -2,8 +2,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 
-import {planJobs, createRefresher} from '../app/src/core/refresh.js';
-import {HttpError, createHttpClient, hostOf} from '../app/src/core/http.js';
+import {planJobs, createRefresher, countMainJobs} from '../app/src/core/refresh.js';
+import {HttpError, createHttpClient, hostOf, hostLimits, MAX_IN_FLIGHT} from '../app/src/core/http.js';
 import {SourceFormatError} from '../app/src/core/formats.js';
 import {createStore, emptyState} from '../app/src/core/store.js';
 import {createFakeClock} from './helpers/fake-clock.mjs';
@@ -80,6 +80,7 @@ function setup({sources = [], titles = [], adapters = {}, state = emptyState(), 
   let current = deepFreeze(state);
   const published = [];
   const progress = [];
+  const mainDone = [];
   const refresher = createRefresher({
     http,
     adapters,
@@ -95,8 +96,11 @@ function setup({sources = [], titles = [], adapters = {}, state = emptyState(), 
     onProgress(done, total) {
       progress.push([done, total]);
     },
+    onMainDone(info) {
+      mainDone.push(info);
+    },
   });
-  return {refresher, fs, saved, http, published, progress, clock, state: () => current, onDisk: () => JSON.parse(fs.readFile(STATE_FILE))};
+  return {refresher, fs, saved, http, published, progress, mainDone, clock, state: () => current, onDisk: () => JSON.parse(fs.readFile(STATE_FILE))};
 }
 
 function deferred() {
@@ -663,7 +667,7 @@ test('run: a notes source backs off on "status 429" and skips a dead host like a
   assert.deepEqual(order.filter(step => step.startsWith('notes')), [`notes ${ids[0]}`]);
   assert.deepEqual(env.state().sources.crazy, {lastOk: 0, lastTry: T0, etag: null, error: 'status 429', gaveUp: true});
   assert.deepEqual(env.state().titles[ids[0]].crazy, {checkedAt: T0, okAt: 0, error: 'status 429'});
-  assert.deepEqual(env.progress[env.progress.length - 1], [5, 5]);
+  assert.deepEqual(env.progress[env.progress.length - 1], [4, 4]); // the notes job is not part of the progress
 
   failure.error = new HttpError('timeout', 'gave up');
   order.length = 0;
@@ -1860,8 +1864,8 @@ test('cold run, 79 games on three sources: under 75 s instead of over four minut
   assert.ok(serialTook > 3 * took, `one at a time: ${serialTook} ms, in lanes: ${took} ms`);
 });
 
-test('a native layer that answers one request at a time: no source is lost, the run falls back to one at a time and says so', async () => {
-  // As seen on the console: four requests "in flight", worked off one by one. A quick request of
+for (const W of [4, MAX_IN_FLIGHT]) test(`a native layer that answers one request at a time: no source is lost, the run falls back to one at a time and says so (${W} at once)`, async () => {
+  // As seen on the console: W requests "in flight", worked off one by one. A quick request of
   // the official source waits behind slow searches for longer than the client waits for an answer.
   const clock = createFakeClock(T0);
   const latency = {'dlps.example': 8000, 'prospero.example': 230, 'overdrive.example': 150};
@@ -1894,7 +1898,7 @@ test('a native layer that answers one request at a time: no source is lost, the 
     });
     serve();
   });
-  const http = createHttpClient({request, now: clock.now, setTimeout: clock.setTimeout, clearTimeout: clock.clearTimeout});
+  const http = createHttpClient({request, now: clock.now, setTimeout: clock.setTimeout, clearTimeout: clock.clearTimeout, maxInFlight: W});
   const dlps = titleAdapter('dlps', async (src, client, installed) => {
     await client.get(`${src.url}/search?q=${installed.titleId}`);
     return {releases: [release('01.003.000')]};
@@ -1934,7 +1938,7 @@ test('a native layer that answers one request at a time: no source is lost, the 
   assert.ok(gaveUp >= 1, JSON.stringify(net));
   assert.equal(net.requests, starts.length);
   assert.equal(net.requests, 4 * 5 + gaveUp);
-  assert.equal(net.peakInFlight, 4);
+  assert.equal(net.peakInFlight, Math.min(W, 6)); // three lanes of two
   const firstAlone = starts.findIndex((start, i) => starts.slice(i).every(later => later.alone));
   assert.ok(firstAlone >= 0 && starts.length - firstAlone >= 5, JSON.stringify(starts));
   assert.deepEqual(Object.keys(net.hosts).sort(), ['dlps.example', 'overdrive.example', 'prospero.example']);
@@ -2267,5 +2271,387 @@ test('run: a job that was to be asked once more is not, when its source was swit
     assert.deepEqual({done: result.done, failedSources: result.failedSources}, {done: 3, failedSources: []});
     assert.deepEqual(env.progress[env.progress.length - 1], [3, 3]);
     assert.equal('one' in env.state().sources, false);
+  }
+});
+
+// ---------------------------------------------------------------- run: host classes and the notes tail
+
+test('lanes: as many jobs at once as the host class allows on its own hosts; the host gets that class for the run', async () => {
+  for (const withClient of [true, false]) {
+    const ids = titleIds(10);
+    const cdn = gatedAdapter('cdn');
+    cdn.hostClass = 'cdn';
+    const history = gatedAdapter('history');
+    history.hostClass = 'patch-history';
+    const moved = gatedAdapter('moved');
+    moved.hostClass = 'cdn'; // an overdrive source pointed at another site: not a CDN there
+    const plain = gatedAdapter('plain');
+    const odd = gatedAdapter('odd');
+    odd.hostClass = 'no-such-class'; // a class nobody knows: the default
+    const paced = gatedAdapter('paced');
+    paced.hostClass = 'cdn';
+    paced.paceMs = 1000; // a pace wins over any class
+    const all = [cdn, history, moved, plain, odd, paced];
+    const urls = {
+      cdn: 'https://Raw.GitHubUserContent.com/x/{titleId}.json', history: 'https://prosperopatches.com', moved: 'https://mirror.example/{titleId}.json',
+      plain: 'https://mirror.example/search?q={titleId}', odd: 'https://odd.example', paced: 'https://raw.githubusercontent.com/paced',
+    };
+    // the client's answer is what the lane takes; without limitHost the same table decides
+    const http = withClient
+      ? {...fakeHttp(), limited: [], paced: [], limitHost(host, name) { this.limited.push([host, name]); return hostLimits(name, host); }, pace(host, ms) { this.paced.push([host, ms]); }}
+      : fakeHttp();
+    const env = setup({
+      sources: all.map(adapter => source(adapter.type, adapter.type, {url: urls[adapter.type]})),
+      titles: ids.map(id => title(id)),
+      adapters: byType(...all),
+      http,
+    });
+    env.refresher.start();
+    await env.clock.advance(0);
+    for (const adapter of all) assert.equal(adapter.waiting().length, 1, adapter.type);
+    for (const adapter of all) adapter.answer(ids[0]);
+    await env.clock.advance(0);
+    assert.deepEqual(all.map(adapter => adapter.waiting().length), [6, 3, 2, 2, 2, 1], `with limitHost: ${withClient}`);
+    if (withClient) {
+      assert.deepEqual(http.limited, [['raw.githubusercontent.com', 'cdn'], ['prosperopatches.com', 'patch-history'], ['mirror.example', 'cdn'], ['odd.example', 'no-such-class']]);
+      assert.deepEqual(http.paced, [['raw.githubusercontent.com', 1000]]);
+    }
+    for (const adapter of all) {
+      while (adapter.waiting().length > 0) {
+        adapter.answer(adapter.waiting()[0]);
+        await env.clock.advance(0);
+      }
+    }
+    assert.deepEqual(all.map(adapter => adapter.peak), [6, 3, 2, 2, 2, 1]);
+  }
+});
+
+test('lanes: the lane takes the width the client gives the host', async () => {
+  const ids = titleIds(6);
+  const cdn = gatedAdapter('cdn');
+  cdn.hostClass = 'cdn';
+  const http = {...fakeHttp(), limitHost() { return {inFlight: 4, gapMs: 50}; }};
+  const env = setup({sources: [source('cdn', 'cdn', {url: 'https://raw.githubusercontent.com/x'})], titles: ids.map(id => title(id)), adapters: byType(cdn), http});
+  env.refresher.start();
+  await env.clock.advance(0);
+  cdn.answer(ids[0]);
+  await env.clock.advance(0);
+  assert.equal(cdn.waiting().length, 4);
+});
+
+test('a source moved to a site that is not on its class\'s list gets the ordinary limits there, and so does another source on that site', async () => {
+  const clock = createFakeClock(T0);
+  const net = {starts: [], perHost: new Map(), peakPerHost: new Map()};
+  const request = url => {
+    const host = hostOf(url);
+    const count = delta => {
+      net.perHost.set(host, (net.perHost.get(host) || 0) + delta);
+      net.peakPerHost.set(host, Math.max(net.peakPerHost.get(host) || 0, net.perHost.get(host)));
+    };
+    net.starts.push({host, at: clock.now() - T0});
+    count(1);
+    return new Promise(resolve => clock.setTimeout(() => {
+      count(-1);
+      resolve({status: 200, headers: {}, text: async () => url});
+    }, 1000));
+  };
+  const http = createHttpClient({request, now: clock.now, setTimeout: clock.setTimeout, clearTimeout: clock.clearTimeout});
+  const files = type => titleAdapter(type, async (src, client, installed) => {
+    await client.get(src.url.split('{titleId}').join(installed.titleId));
+    return {releases: []};
+  });
+  const moved = files('moved');
+  moved.hostClass = 'cdn';
+  const listed = files('listed');
+  listed.hostClass = 'cdn';
+  const neighbour = files('neighbour');
+  const env = setup({
+    sources: [
+      source('moved', 'moved', {url: 'https://Mirror.example/releases/{titleId}.json'}),
+      source('neighbour', 'neighbour', {url: 'https://mirror.example/other/{titleId}'}),
+      source('listed', 'listed', {url: 'https://RAW.githubusercontent.com/x/{titleId}.json'}),
+    ],
+    titles: titleIds(12).map(id => title(id)),
+    adapters: byType(moved, listed, neighbour),
+    http,
+    clock,
+  });
+  let result = null;
+  env.refresher.start().then(value => { result = value; });
+  await clock.advance(10 * MINUTE);
+  assert.equal(result.done, 36);
+  assert.equal(net.peakPerHost.get('mirror.example'), 2);
+  const mirror = net.starts.filter(start => start.host === 'mirror.example').map(start => start.at);
+  assert.equal(mirror.length, 24);
+  for (let i = 1; i < mirror.length; i++) assert.ok(mirror[i] - mirror[i - 1] >= 250, `${mirror[i - 1]} then ${mirror[i]}`);
+  assert.equal(net.peakPerHost.get('raw.githubusercontent.com'), 6);
+  assert.deepEqual(http.limits().hosts, {'raw.githubusercontent.com': {inFlight: 6, gapMs: 50}});
+});
+
+test('countMainJobs: the planned jobs that count towards the progress are those of sources that are not notes', () => {
+  const adapters = byType(titleAdapter('official', () => ({}), {kind: 'official'}), notesAdapter(), titleAdapter('store', () => ({})));
+  const sources = [source('crazy', 'notes'), source('prospero', 'official'), source('overdrive', 'store'), source('gone', 'nothing')];
+  const jobs = [
+    {sourceId: 'prospero', mode: 'title', titleId: 'PPSA00001'},
+    {sourceId: 'overdrive', mode: 'title', titleId: 'PPSA00001'},
+    {sourceId: 'crazy', mode: 'title', titleId: 'PPSA00001'},
+    {sourceId: 'crazy', mode: 'title', titleId: 'PPSA00002'},
+  ];
+  assert.equal(countMainJobs(jobs, sources, adapters), 2);
+  assert.equal(countMainJobs([], sources, adapters), 0);
+  assert.equal(countMainJobs(null, null, null), 0);
+});
+
+test('run: the progress leaves the notes out; when the rest is through the run says so once, and the notes land after that', async () => {
+  const ids = titleIds(3);
+  const officialAdapter = gatedAdapter('official', {kind: 'official'});
+  const store = gatedAdapter('store');
+  const notes = gatedAdapter('notes', {kind: 'notes', needsOfficialNewer: true});
+  const state = {...emptyState(), titles: Object.fromEntries(ids.map(id => [id, {prospero: official(['01.055.000'], {checkedAt: T0})}]))};
+  const env = setup({
+    sources: [source('crazy', 'notes'), source('overdrive', 'store'), source('prospero', 'official', {intervalMinutes: 600})],
+    titles: ids.map(id => title(id)),
+    adapters: byType(officialAdapter, store, notes),
+    state,
+    http: fakeHttp(),
+  });
+  // the official source is fresh: only the store counts, the notes come on top
+  let result = null;
+  const first = env.refresher.start();
+  first.then(value => { result = value; });
+  await env.clock.advance(0);
+  assert.deepEqual(env.mainDone, []);
+  // the store is not through, but the official one has nothing to ask: the notes start already
+  assert.deepEqual(notes.waiting(), [ids[0]]);
+  store.answer(ids[0]);
+  await env.clock.advance(1000);
+  notes.answer(ids[0], {notes: [note('01.055.000')]});
+  await env.clock.advance(0);
+  assert.deepEqual(env.progress, [[1, 3]], 'a notes answer moves no bar');
+  while (store.waiting().length > 0) {
+    store.answer(store.waiting()[0]);
+    await env.clock.advance(0);
+  }
+  assert.deepEqual(env.progress, [[1, 3], [2, 3], [3, 3]]);
+  assert.deepEqual(env.mainDone, [{at: T0 + 1000, notesLeft: true}]);
+  // still one run: a second start is that run, and it is not over
+  assert.equal(env.refresher.isRunning(), true);
+  assert.equal(env.refresher.start({force: true}), first);
+  assert.equal(result, null);
+  await env.clock.advance(5000);
+  while (notes.waiting().length > 0) {
+    notes.answer(notes.waiting()[0], {notes: []});
+    await env.clock.advance(0);
+  }
+  assert.deepEqual(result, {done: 6, failedSources: [], slowed: [], retried: 0, serial: false});
+  assert.equal(env.refresher.isRunning(), false);
+  assert.equal(env.mainDone.length, 1);
+  assert.deepEqual(env.progress, [[1, 3], [2, 3], [3, 3]]);
+  assert.deepEqual(env.state().titles[ids[0]].crazy.notes, [note('01.055.000')]);
+  assert.deepEqual(env.state().titles[ids[2]].crazy, {checkedAt: T0 + 6000, okAt: T0 + 6000, notes: []});
+});
+
+test('run: without notes the rest is through when the run is, and a run with notes only is through with the rest at once', async () => {
+  const ids = titleIds(2);
+  const store = titleAdapter('store', () => ({releases: []}));
+  const plain = setup({sources: [source('overdrive', 'store')], titles: ids.map(id => title(id)), adapters: byType(store)});
+  let doneAt = null;
+  const run = plain.refresher.start().then(value => {
+    doneAt = plain.mainDone.length;
+    return value;
+  });
+  assert.deepEqual((await run).done, 2);
+  assert.equal(doneAt, 1, 'told before the run resolves');
+  assert.deepEqual(plain.mainDone, [{at: T0, notesLeft: false}]);
+  // nothing due: told all the same, at once
+  await plain.refresher.start();
+  assert.deepEqual(plain.mainDone, [{at: T0, notesLeft: false}, {at: T0, notesLeft: false}]);
+
+  const notes = gatedAdapter('notes', {kind: 'notes', needsOfficialNewer: true});
+  const state = {...emptyState(), titles: Object.fromEntries(ids.map(id => [id, {prospero: official(['01.055.000'], {checkedAt: T0})}]))};
+  const only = setup({
+    sources: [source('crazy', 'notes'), source('prospero', 'official', {intervalMinutes: 600})],
+    titles: ids.map(id => title(id)),
+    adapters: byType(titleAdapter('official', () => ({patches: []}), {kind: 'official'}), notes),
+    state,
+  });
+  only.refresher.start();
+  await only.clock.advance(0);
+  assert.deepEqual(only.mainDone, [{at: T0, notesLeft: true}]);
+  assert.equal(only.refresher.isRunning(), true);
+  while (notes.waiting().length > 0) {
+    notes.answer(notes.waiting()[0], {notes: []});
+    await only.clock.advance(0);
+  }
+  assert.equal(only.refresher.isRunning(), false);
+  assert.deepEqual(only.progress, []);
+  assert.equal(only.mainDone.length, 1);
+});
+
+test('run: a caller whose onMainDone throws does not stop the run', async () => {
+  const store = titleAdapter('store', () => ({releases: []}));
+  const fs = createFakeFs();
+  let current = emptyState();
+  const refresher = createRefresher({
+    http: fakeHttp(), adapters: byType(store), store: createStore(fs), now: () => T0,
+    getTitles: () => titleIds(2).map(id => title(id)), getSources: () => [source('overdrive', 'store')],
+    getState: () => current, setState: next => { current = next; },
+    onMainDone() { throw new Error('screen gone'); },
+  });
+  assert.equal((await refresher.start()).done, 2);
+});
+
+// The forced "refresh all" measured on the console: a CDN with a file per title, two patch-history
+// sites with a page and a lookup per title (about half a second each), a notes site that takes ten
+// seconds an answer, and with `crawl` a site read one page a second (46 pages).
+function measuredRun({classes, clientOptions = {}, crawl = false}) {
+  const clock = createFakeClock(T0);
+  const latency = {'raw.githubusercontent.com': 520, 'prosperopatches.com': 520, 'orbispatches.com': 520, 'notes.example': 10000, 'crawl.example': 170};
+  const net = {starts: [], inFlight: 0, peak: 0, perHost: new Map(), peakPerHost: new Map()};
+  const request = url => {
+    const host = hostOf(url);
+    const count = delta => {
+      net.inFlight += delta;
+      net.perHost.set(host, (net.perHost.get(host) || 0) + delta);
+      net.peak = Math.max(net.peak, net.inFlight);
+      net.peakPerHost.set(host, Math.max(net.peakPerHost.get(host) || 0, net.perHost.get(host)));
+    };
+    net.starts.push({host, at: clock.now() - T0});
+    count(1);
+    return new Promise(resolve => clock.setTimeout(() => {
+      count(-1);
+      resolve({status: 200, headers: {}, text: async () => url});
+    }, latency[host]));
+  };
+  const http = createHttpClient({request, now: clock.now, setTimeout: clock.setTimeout, clearTimeout: clock.clearTimeout, ...clientOptions});
+  const history = (type, appliesTo) => titleAdapter(type, async (src, client, installed) => {
+    await client.get(`${src.url}/${installed.titleId}`);
+    await client.post(`${src.url}/api/internal/loadpatches`, {body: installed.titleId});
+    return {patches: [patch('01.004.000')]};
+  }, {kind: 'official', appliesTo});
+  // 130 requests to the PS5 site, as measured: 65 of the 72 PS5 games
+  const prospero = history('prospero', installed => installed.platform === 'ps5' && installed.titleId <= 'PPSA00065');
+  const orbis = history('orbis', installed => installed.platform === 'ps4');
+  const overdrive = titleAdapter('overdrive', async (src, client, installed) => {
+    await client.get(src.url.split('{titleId}').join(installed.titleId));
+    return {releases: [release('01.002.000')]};
+  });
+  const notes = titleAdapter('notes', async (src, client, installed) => {
+    await client.get(src.url.split('{query}').join(installed.titleId));
+    return {notes: []};
+  }, {kind: 'notes', needsOfficialNewer: true, appliesTo: installed => installed.titleId <= 'PPSA00030'});
+  const pages = titleAdapter('pages', async (src, client, installed) => {
+    await client.get(`${src.url}/${installed.titleId}`);
+    return {releases: []};
+  }, {appliesTo: installed => installed.platform === 'ps5' && installed.titleId <= 'PPSA00046'});
+  pages.paceMs = 1000;
+  if (classes) {
+    overdrive.hostClass = 'cdn';
+    prospero.hostClass = 'patch-history';
+    orbis.hostClass = 'patch-history';
+  }
+  const ids = titleIds(72);
+  const ps4 = Array.from({length: 7}, (_, i) => `CUSA${String(i + 1).padStart(5, '0')}`);
+  const titles = ids.map(id => title(id, {installedVersion: '01.000.000'})).concat(ps4.map(id => title(id, {platform: 'ps4', installedVersion: '01.00'})));
+  // the cache from the last run: 30 of the games have a newer official patch, so the notes ask about them
+  const state = {...emptyState(), titles: Object.fromEntries(ids.slice(0, 30).map(id => [id, {'official-prospero': official(['01.004.000'], {checkedAt: T0})}]))};
+  const env = setup({
+    sources: [
+      source('official-prospero', 'prospero', {url: 'https://prosperopatches.com'}),
+      source('official-orbis', 'orbis', {url: 'https://orbispatches.com'}),
+      source('overdrive', 'overdrive', {url: 'https://raw.githubusercontent.com/releases/{titleId}.json'}),
+      source('notes', 'notes', {url: 'https://notes.example/search?q={query}', intervalMinutes: 1440}),
+      source('crawl', 'pages', {url: 'https://crawl.example', enabled: crawl}),
+    ],
+    titles,
+    adapters: byType(prospero, orbis, overdrive, notes, pages),
+    state,
+    http,
+    clock,
+  });
+  return {env, clock, net, http};
+}
+
+test('the measured refresh: the part before the notes takes about 26 s with the host classes instead of 36 s; the notes come after, two at a time', async () => {
+  const runOf = async options => {
+    const {env, clock, net, http} = measuredRun(options);
+    let took = null;
+    env.refresher.start({force: true}).then(() => { took = clock.now() - T0; });
+    await clock.advance(10 * MINUTE);
+    assert.equal(env.mainDone.length, 1);
+    return {env, net, http, took, main: env.mainDone[0].at - T0, notesLeft: env.mainDone[0].notesLeft};
+  };
+  const now = await runOf({classes: true});
+  const before = await runOf({classes: false, clientOptions: {maxInFlight: 4}});
+  // the same requests either way: 65 + 7 page-and-lookup pairs, 79 files, 30 searches
+  assert.equal(now.net.starts.length, 2 * 72 + 79 + 30);
+  assert.equal(before.net.starts.length, now.net.starts.length);
+  // 130 requests of half a second, three at a time, is 22.5 s at best; the CDN's burst at the
+  // start takes six of the eight slots for its first 8 s
+  assert.ok(now.main <= 27000, `with classes the rest was through after ${now.main} ms`);
+  assert.ok(before.main >= 34000, `with the old limits after ${before.main} ms`);
+  assert.equal(now.notesLeft, true);
+  assert.ok(now.took > now.main + 10000, `the notes went on until ${now.took} ms`);
+  assert.equal(now.env.progress[now.env.progress.length - 1][0], 72 + 79);
+  // the limits held: eight at once, six on the CDN, three on a patch-history site, two on the notes site
+  assert.equal(now.net.peak, MAX_IN_FLIGHT);
+  assert.equal(now.net.peakPerHost.get('raw.githubusercontent.com'), 6);
+  assert.equal(now.net.peakPerHost.get('prosperopatches.com'), 3);
+  assert.ok(now.net.peakPerHost.get('orbispatches.com') <= 3);
+  assert.equal(now.net.peakPerHost.get('notes.example'), 2);
+  for (const [host, gap] of [['raw.githubusercontent.com', 50], ['prosperopatches.com', 150], ['orbispatches.com', 150], ['notes.example', 250]]) {
+    const starts = now.net.starts.filter(start => start.host === host).map(start => start.at);
+    for (let i = 1; i < starts.length; i++) assert.ok(starts[i] - starts[i - 1] >= gap, `${host}: ${starts[i - 1]} then ${starts[i]}`);
+  }
+  assert.deepEqual(now.http.limits(), {
+    maxInFlight: 8, perHost: {inFlight: 2, gapMs: 250},
+    hosts: {'prosperopatches.com': {inFlight: 3, gapMs: 150}, 'orbispatches.com': {inFlight: 3, gapMs: 150}, 'raw.githubusercontent.com': {inFlight: 6, gapMs: 50}},
+  });
+});
+
+test('the measured refresh with the paced crawl: the crawl is the floor, one page a second, whatever the other limits', async () => {
+  const {env, clock, net} = measuredRun({classes: true, crawl: true});
+  env.refresher.start({force: true});
+  await clock.advance(10 * MINUTE);
+  const crawl = net.starts.filter(start => start.host === 'crawl.example').map(start => start.at);
+  assert.equal(crawl.length, 46);
+  for (let i = 1; i < crawl.length; i++) assert.ok(crawl[i] - crawl[i - 1] >= 1000, `${crawl[i - 1]} then ${crawl[i]}`);
+  assert.equal(net.peakPerHost.get('crawl.example'), 1);
+  const main = env.mainDone[0].at - T0;
+  // 46 pages a second apart: 45 s and the last answer, and not much more with eight slots to share
+  assert.ok(main >= 45170 && main <= 47000, `the rest was through after ${main} ms`);
+});
+
+test('run: onMainDone sees the run as running, also when nothing but notes (or nothing at all) is due', async () => {
+  const ids = titleIds(2);
+  const notes = gatedAdapter('notes', {kind: 'notes', needsOfficialNewer: true});
+  const state = {...emptyState(), titles: Object.fromEntries(ids.map(id => [id, {prospero: official(['01.055.000'], {checkedAt: T0})}]))};
+  for (const withNotes of [true, false]) {
+    let current = state;
+    const seen = [];
+    let refresher = null;
+    let returned = false;
+    refresher = createRefresher({
+      http: fakeHttp(), store: createStore(createFakeFs()), now: () => T0,
+      adapters: byType(titleAdapter('official', () => ({patches: []}), {kind: 'official'}), notes),
+      getTitles: () => ids.map(id => title(id)),
+      getSources: () => [source('crazy', 'notes', {enabled: withNotes}), source('prospero', 'official', {intervalMinutes: 600})],
+      getState: () => current, setState: next => { current = next; },
+      onMainDone(info) { seen.push({...info, running: refresher.isRunning(), returned}); },
+    });
+    let resolved = false;
+    refresher.start().then(() => { resolved = true; });
+    returned = true;
+    assert.deepEqual(seen, [], 'not inside start()');
+    await Promise.resolve();
+    assert.deepEqual(seen, [{at: T0, notesLeft: withNotes, running: true, returned: true}]);
+    assert.equal(resolved, false);
+    while (notes.waiting().length > 0) {
+      notes.answer(notes.waiting()[0], {notes: []});
+      await new Promise(resolve => setImmediate(resolve));
+    }
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(resolved, true);
+    assert.equal(seen.length, 1);
   }
 });

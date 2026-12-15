@@ -133,6 +133,7 @@ export const prospero = {
   type: 'prospero-history',
   mode: 'title',
   kind: 'official',
+  hostClass: 'patch-history', // a few requests at once (HOST_CLASSES in http.js)
   appliesTo(title) {
     return title.platform === 'ps5';
   },

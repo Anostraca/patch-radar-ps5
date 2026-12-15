@@ -478,7 +478,8 @@ for (const f of flows) {
       // Nothing is kept on the adapter between calls.
       assert.equal(JSON.stringify(f.adapter).includes(key), false);
     }
-    assert.deepEqual(Object.keys(f.adapter).sort(), ['appliesTo', 'fetchTitle', 'kind', 'mode', 'type']);
+    assert.deepEqual(Object.keys(f.adapter).sort(), ['appliesTo', 'fetchTitle', 'hostClass', 'kind', 'mode', 'type']);
+    assert.equal(f.adapter.hostClass, 'patch-history');
   });
 }
 

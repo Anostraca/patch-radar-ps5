@@ -161,8 +161,9 @@ version adds is appended to an existing file once, in its default state.
 - Every refresh except the first one after start reads the installed games again before asking
   the sources (Square: only that game), so games installed, updated or removed while the app is
   open are picked up. A background refresh does so only when something is due.
-- Sources are checked side by side: up to four requests at once, at most two per host, each
-  given up after 15 to 30 s depending on the source. A host that asks to slow down gets one
+- Sources are checked side by side: up to eight requests at once, with a limit per host (the
+  host of the `overdrive` list up to six, the two patch-history sites three, every other site
+  two), each given up after 15 to 30 s depending on the source. A host that asks to slow down gets one
   request at a time. A source whose host does not answer, or that keeps failing, is given up
   until its interval has passed; its older results stay and are marked stale.
 - The notes sources are asked last, and only for games that already show a newer official
@@ -205,21 +206,30 @@ The toolchain lives outside the project, in `$PATCH_RADAR_TOOLCHAIN` (default
 `$HOME/.cache/patch-radar`). `setup-toolchain.sh` checks out
 [PS5 React](https://github.com/half144/ps5-react) at commit
 `7ebb91f44707f7d5e5728bdc7e5bb0f177021e3b`, fetches two framework dependencies whose original
-URLs are gone from a mirror, and applies seven local patches to the framework:
+URLs are gone from a mirror, builds libnghttp2 1.71.0 and libcurl 8.18.0 with HTTP/2 for the
+console from their release tarballs (pinned by sha256, built in `$PATCH_RADAR_TOOLCHAIN/http2`),
+and applies eight local patches to the framework:
 
 1. **Data root**: the framework's cache and log go to `/data/patch-radar`.
 2. **Firmware detection**: the console's own firmware version is reported.
-3. **Request pool**: four request services instead of one.
+3. **Request pool**: eight request services instead of one, set by one constant
+   (`request_pool_size`); a checkout patched with the earlier four-member pool is upgraded.
 4. **Request pool stats**: a short summary of what the pool did, in the log.
-5. **Sound loop**: looping playback of one clip, used for the menu music.
+5. **Sound loop**: looping playback of a clip, used for the menu music (three tracks played in
+   rotation, a few minutes each).
 6. **UTC offset** (v2): the console's local time offset from UTC, for the header clock, read
    through a direct import of `sceKernelConvertUtcToLocaltime` with the C library's local time
    as a second witness (the framework's optional-symbol lookup found nothing on firmware 13.60).
 7. **Client name**: every request names the app, `PatchRadar/<version>` (the version in
    `app/app.json`), instead of the framework's default name.
+8. **HTTP/2** (v2): requests use HTTP/2 when the server offers it (ALPN over TLS), else HTTP/1.1,
+   and HTTP/1.1 outright with a libcurl that has no HTTP/2; the console build links the libcurl
+   and libnghttp2 built above instead of the framework's libcurl, which has no HTTP/2. The
+   framework's image loading and ranged fetches share the same transport setup, so they negotiate
+   HTTP/2 too; downloads to disk stay on HTTP/1.1.
 
 `build.sh` refuses to build when any patch is missing. The setup script is safe to run again.
-Patches 2 to 7 are recognised by marker comments that keep the project's earlier name
+Patches 2 to 8 are recognised by marker comments that keep the project's earlier name
 (`updates-helper: ...`), so checkouts patched before the rename are not patched twice.
 
 The development helpers `scripts/deploy.sh` and `scripts/console-read.sh` talk to the console

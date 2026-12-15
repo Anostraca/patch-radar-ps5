@@ -111,4 +111,5 @@ async function fetchTitle(source, http, title) {
   return {releases: parseOverdriveReleases(json)};
 }
 
-export const overdrive = {type: 'overdrive-release', mode: 'title', kind: 'store', appliesTo: () => true, fetchTitle};
+// hostClass: one small file per title from a CDN, many at once (HOST_CLASSES in http.js).
+export const overdrive = {type: 'overdrive-release', mode: 'title', kind: 'store', hostClass: 'cdn', appliesTo: () => true, fetchTitle};

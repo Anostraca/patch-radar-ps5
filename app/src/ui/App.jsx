@@ -14,7 +14,7 @@ import {createScan, scanInstalled, scanTitle} from '../core/scan.js';
 import {createHttpClient} from '../core/http.js';
 import {createStore, emptyState} from '../core/store.js';
 import {computeGame} from '../core/status.js';
-import {createRefresher, planJobs} from '../core/refresh.js';
+import {createRefresher, planJobs, countMainJobs} from '../core/refresh.js';
 import {adapters} from '../core/sources/index.js';
 import {
   FILTERS, FILTER_LABELS, buildRows, summary, stepFilter, toggleHidden, toggleSource, buildDebug, createGameCache, EXIT_CLOSED, exitDialogStep,
@@ -25,6 +25,7 @@ import {GameList} from './GameList.jsx';
 import {GameDetail} from './GameDetail.jsx';
 import {SourcesScreen} from './SourcesScreen.jsx';
 import {Hint} from './Hint.jsx';
+import {version} from '../../app.json';
 import {startMusic, stopMusic, setMusicEnabled, isMusicPlaying} from './music.js';
 
 // The button shown for the sources screen. OPTIONS is bound too, but whether the host passes it to
@@ -199,7 +200,7 @@ export function App() {
       phase: 'starting', store: null, refresher: null,
       titles: [], sources: [], state: emptyState(), config: {firmware: null, hidden: [], music: true},
       firmwareRaw: null, firmwareUsed: null, utcOffset: null, scanErrors: [], scanDebug: undefined,
-      focusedId: null, sourcesOpen: false, exit: EXIT_CLOSED, actionsSeen: [], lastRun: null,
+      focusedId: null, sourcesOpen: false, exit: EXIT_CLOSED, actionsSeen: [], lastRun: null, http: null, mainDoneAt: null,
       rows: [], scanning: false, scanTimer: null, lastScan: null, follow: null,
       format: ANY_FORMAT, formats: [ANY_FORMAT],
       views: createGameCache(computeGame), // one view per title, computed again only when its data changed
@@ -235,10 +236,11 @@ export function App() {
     }
   }, []);
 
-  // How many requests a run would make now.
-  const plannedJobs = options => {
+  // How many requests a run would make now; with `main`, only those its progress counts (no notes).
+  const plannedJobs = (options, main = false) => {
     try {
-      return planJobs(live.state, live.sources, adapters, live.titles, Date.now(), options).length;
+      const jobs = planJobs(live.state, live.sources, adapters, live.titles, Date.now(), options);
+      return main ? countMainJobs(jobs, live.sources, adapters) : jobs.length;
     } catch {
       return 0;
     }
@@ -284,15 +286,17 @@ export function App() {
       setProgress(null);
       return;
     }
-    const planned = plannedJobs(options);
+    const planned = plannedJobs(options, true);
     // Shown at once; the first answer can take seconds.
     setProgress(planned > 0 ? {done: 0, total: planned} : null);
+    live.mainDoneAt = null;
     live.refresher.start(options).then(result => {
       setProgress(null);
       setTick(tick => tick + 1);
       if (!manual && result.done === 0) return; // a tick with nothing due
       live.lastRun = {startedAt, finishedAt: Date.now(), done: result.done, failedSources: result.failedSources,
-        slowed: result.slowed, retried: result.retried, serial: result.serial, net: result.net};
+        slowed: result.slowed, retried: result.retried, serial: result.serial, net: result.net,
+        mainDoneAt: live.mainDoneAt, limits: live.http ? live.http.limits() : null};
       writeDebug();
     });
   };
@@ -397,6 +401,7 @@ export function App() {
         const phase = titles.length > 0 ? 'ready' : errors.length > 0 ? 'scan-failed' : 'no-games';
         Object.assign(live, {phase, store, titles, sources, state, config, firmwareRaw, firmwareUsed, scanErrors: errors, scanDebug: debug});
         const http = createHttpClient({request: Http.request, now: Date.now, setTimeout, clearTimeout});
+        live.http = http;
         live.refresher = createRefresher({
           http, adapters, store, now: Date.now,
           getTitles: () => live.titles,
@@ -407,6 +412,12 @@ export function App() {
             setCache(nextState);
           },
           onProgress: (done, total) => setProgress({done, total}),
+          // The rest is through: the bar goes. Notes still on their way get a quiet word instead;
+          // a refresh asked for meanwhile waits for them, as for any run in progress.
+          onMainDone: ({at, notesLeft}) => {
+            live.mainDoneAt = at;
+            setProgress(notesLeft ? {phase: 'notes'} : null);
+          },
         });
         next = {
           phase, titles, sources, firmware: firmwareUsed,
@@ -633,7 +644,7 @@ export function App() {
                 {totals.needFirmware > 0
                   ? <Count n={totals.needFirmware} word={totals.needFirmware === 1 ? 'NEEDS NEWER FW' : 'NEED NEWER FW'} tone="warn" />
                   : null}
-                {progress ? <Text className={head}>{progressLabel(progress)}</Text>
+                {progress ? <Text className={progress.phase === 'notes' ? hint : head}>{progressLabel(progress)}</Text>
                   : scanFailed ? <Text className="font-num text-row text-warn tracking-[0.08em]">LOCAL SCAN FAILED</Text> : null}
               </View>
             ) : null}
@@ -676,7 +687,7 @@ export function App() {
               <Hint button={SOURCES_BUTTON} label="SOURCES" />
               <Hint button="circle" label="EXIT" />
             </View>
-            <Text className={hint}>VERSION INFO ONLY · NO DOWNLOADS</Text>
+            <Text className={hint}>{`VERSION INFO ONLY · NO DOWNLOADS · V${version}`}</Text>
           </View>
         </View>
       </FocusScope>

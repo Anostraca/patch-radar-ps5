@@ -1314,9 +1314,22 @@ test('buildDebug: counts, source health, PS4 titles; no links and no PS5 names',
   assert.equal(debug.firmwareUsed, '13.60');
   assert.deepEqual(debug.ps4, [{titleId: 'CUSA00001', name: 'Old Game', installedVersion: '01.01'}]);
   assert.deepEqual(debug.actionsSeen, ['l2', 'r2']);
-  assert.deepEqual(debug.lastRun, {startedAt: 1, finishedAt: 2, done: 3, failedSources: ['blackbox'], slowed: ['example.org'], retried: 2, serial: true, net: {peakInFlight: 4}});
+  // A record from before the notes tail and the limits: those are null, the rest as it was.
+  assert.deepEqual(debug.lastRun, {
+    startedAt: 1, finishedAt: 2, done: 3, failedSources: ['blackbox'], slowed: ['example.org'], retried: 2, serial: true, net: {peakInFlight: 4},
+    mainDoneAt: null, limits: null,
+  });
   const json = JSON.stringify(debug);
   assert.ok(!/:\/\/|example\.invalid|Secret Name|etag|abc/.test(json), json);
+});
+
+test('buildDebug: lastRun says when the part before the notes was through, and the client\'s limits', () => {
+  const limits = {maxInFlight: 8, perHost: {inFlight: 2, gapMs: 250}, hosts: {'raw.githubusercontent.com': {inFlight: 6, gapMs: 50}, 'www.superpsx.com': {inFlight: 1, gapMs: 1000}}};
+  const debug = buildDebug({lastRun: {startedAt: 1000, finishedAt: 176000, mainDoneAt: 22000, done: 333, failedSources: [], slowed: [], retried: 0, serial: false, limits}});
+  assert.equal(debug.lastRun.mainDoneAt, 22000);
+  assert.deepEqual(debug.lastRun.limits, limits);
+  for (const odd of ['22000', undefined, null]) assert.equal(buildDebug({lastRun: {mainDoneAt: odd}}).lastRun.mainDoneAt, null, String(odd));
+  assert.equal(buildDebug({lastRun: {limits: 'x'}}).lastRun.limits, null);
 });
 
 test('buildDebug: what the scan says about itself goes in as it is, under scanDebug', () => {
@@ -1567,6 +1580,10 @@ test('progressLabel: which phase of a refresh is running, and how far it is', ()
   // The bar is the refresh's: reading the installed games takes a moment and has no bar.
   assert.equal(progressFraction({phase: 'scan', done: 34, total: 79}), null);
   assert.equal(progressFraction({phase: 'refresh', done: 1, total: 4}), 0.25);
+  // The rest of the run is through and only notes are still coming: a quiet word, no bar.
+  assert.equal(progressLabel({phase: 'notes'}), 'LOADING NOTES');
+  assert.equal(progressFraction({phase: 'notes'}), null);
+  assert.equal(progressFraction({phase: 'notes', done: 1, total: 4}), null);
 });
 
 test('createGameCache: a title the scan read anew is computed again, the others are not', () => {
