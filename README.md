@@ -88,6 +88,7 @@ ShadowMountPlus copies the tile art only when it first registers a title. To uni
 | D-pad Left / Right | Format filter (the row under the tabs): `ANY`, or only games listed in that format (PKG, EXFAT, FFPFSC, ...; under Updates: with a newer version in it); stops at the first and the last choice; combines with the status tab, not kept between starts |
 | Triangle | Refresh all games now: the installed games and their versions are read again first, then the sources are asked |
 | Square | Refresh the selected game now: its installed version is read again first |
+| Triangle or Square during a refresh | The new refresh waits (`QUEUED` in the header) and starts when the one in progress is through |
 | L2 | Hide or show the selected game |
 | R2 (or OPTIONS) | Open or close the Sources screen |
 | Cross on a source row (Sources screen) | Source on or off, from the next refresh; kept in `sources.json` |

@@ -1,5 +1,11 @@
 # Changelog
 
+## 01.000.004
+
+- Triangle and Square work while a refresh is in progress: the refresh they ask for is shown as
+  `QUEUED` and starts when the one in progress is through, its notes included. Until now such a
+  press was ignored without a word.
+
 ## 01.000.003
 
 - Games on an M.2 SSD or on USB extended storage are listed too. Only the internal app folder was

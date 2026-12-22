@@ -334,11 +334,24 @@ export function focusAfter(rowIds, removed, focusedId) {
  * The header's word for a refresh in progress. `progress` is {done, total} with `phase: 'scan'`
  * while the installed games are read again (in titles), else of the run (in jobs, notes not
  * counted); {phase: 'notes'} when only the notes of the run are still on their way; null between runs.
+ * `queued`: another refresh was asked for and starts when this one is through.
  */
-export function progressLabel(progress) {
-  if (progress === null || typeof progress !== 'object') return null;
-  if (progress.phase === 'notes') return 'LOADING NOTES';
-  return `${progress.phase === 'scan' ? 'SCANNING' : 'REFRESHING'} ${progress.done}/${progress.total}`;
+export function progressLabel(progress, queued = false) {
+  if (progress === null || typeof progress !== 'object') return queued ? 'REFRESH QUEUED' : null;
+  if (progress.phase === 'notes') return queued ? 'REFRESH QUEUED' : 'LOADING NOTES';
+  // The header has no room for one more word: QUEUED takes the place of the phase.
+  return `${queued ? 'QUEUED ·' : progress.phase === 'scan' ? 'SCANNING' : 'REFRESHING'} ${progress.done}/${progress.total}`;
+}
+
+/**
+ * The refreshes to start after the one in progress, in order, when a button asks for another:
+ * title IDs, or null for all games. All games covers every single game, and nothing is in the list
+ * twice. `running` is what a button asked the refresh in progress for, in the same terms: that is
+ * not asked again. Undefined: no button started it, or only its notes are still on their way.
+ */
+export function queueRefresh(queue, titleId, running) {
+  if (running === null || running === titleId || queue.includes(null) || queue.includes(titleId)) return queue;
+  return titleId === null ? [null] : [...queue, titleId];
 }
 
 /**

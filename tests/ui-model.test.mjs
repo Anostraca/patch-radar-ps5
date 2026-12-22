@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import {
   FILTERS, buildRows, summary, stepFilter, toggleHidden, toggleSource, countByStatus, buildDebug, createGameCache, EXIT_CLOSED, exitDialogStep,
   progressFraction, ANY_FORMAT, formatKeys, formatOptions, matchesFormat, newestInFormat, stepFormat,
-  mergeScan, replaceTitle, focusAfter, progressLabel, formatWindow, isDpadStep,
+  mergeScan, replaceTitle, focusAfter, progressLabel, queueRefresh, formatWindow, isDpadStep,
 } from '../app/src/ui/model.js';
 import {computeGame} from '../app/src/core/status.js';
 import {
@@ -1584,6 +1584,33 @@ test('progressLabel: which phase of a refresh is running, and how far it is', ()
   assert.equal(progressLabel({phase: 'notes'}), 'LOADING NOTES');
   assert.equal(progressFraction({phase: 'notes'}), null);
   assert.equal(progressFraction({phase: 'notes', done: 1, total: 4}), null);
+});
+
+test('progressLabel: a refresh that waits for its turn is said', () => {
+  assert.equal(progressLabel({phase: 'notes'}, true), 'REFRESH QUEUED');
+  assert.equal(progressLabel(null, true), 'REFRESH QUEUED');
+  assert.equal(progressLabel({done: 12, total: 271}, true), 'QUEUED · 12/271');
+  assert.equal(progressLabel({phase: 'scan', done: 34, total: 79}, true), 'QUEUED · 34/79');
+  assert.equal(progressLabel({phase: 'notes'}, false), 'LOADING NOTES');
+});
+
+test('queueRefresh: a button pressed during a refresh is kept for after it', () => {
+  // null is all games. The refresh in progress was not asked for, or only its notes are left.
+  assert.deepEqual(queueRefresh([], null, undefined), [null]);
+  assert.deepEqual(queueRefresh([], 'PPSA00001', undefined), ['PPSA00001']);
+  assert.deepEqual(queueRefresh(['PPSA00001'], 'PPSA00002', undefined), ['PPSA00001', 'PPSA00002'], 'in the order asked');
+  assert.deepEqual(queueRefresh(['PPSA00001'], 'PPSA00001', undefined), ['PPSA00001'], 'once each');
+  assert.deepEqual(queueRefresh(['PPSA00001', 'PPSA00002'], null, undefined), [null], 'all games covers each of them');
+  assert.deepEqual(queueRefresh([null], 'PPSA00001', undefined), [null]);
+  assert.deepEqual(queueRefresh([null], null, undefined), [null]);
+});
+
+test('queueRefresh: what is being refreshed on request right now is not queued again', () => {
+  assert.deepEqual(queueRefresh([], null, null), []);
+  assert.deepEqual(queueRefresh([], 'PPSA00001', null), [], 'all games are being refreshed');
+  assert.deepEqual(queueRefresh([], 'PPSA00001', 'PPSA00001'), []);
+  assert.deepEqual(queueRefresh([], 'PPSA00002', 'PPSA00001'), ['PPSA00002']);
+  assert.deepEqual(queueRefresh([], null, 'PPSA00001'), [null]);
 });
 
 test('createGameCache: a title the scan read anew is computed again, the others are not', () => {

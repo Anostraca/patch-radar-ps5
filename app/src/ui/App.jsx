@@ -18,7 +18,7 @@ import {createRefresher, planJobs, countMainJobs} from '../core/refresh.js';
 import {adapters} from '../core/sources/index.js';
 import {
   FILTERS, FILTER_LABELS, buildRows, summary, stepFilter, toggleHidden, toggleSource, buildDebug, createGameCache, EXIT_CLOSED, exitDialogStep,
-  progressFraction, ANY_FORMAT, formatOptions, formatWindow, stepFormat, isDpadStep, mergeScan, replaceTitle, focusAfter, progressLabel,
+  progressFraction, ANY_FORMAT, formatOptions, formatWindow, stepFormat, isDpadStep, mergeScan, replaceTitle, focusAfter, progressLabel, queueRefresh,
 } from './model.js';
 import {clip, displayName, firmwareText, clockText, localOffsetMinutes, msToNextMinute} from './format.js';
 import {GameList} from './GameList.jsx';
@@ -202,6 +202,7 @@ export function App() {
       firmwareRaw: null, firmwareUsed: null, utcOffset: null, scanErrors: [], scanDebug: undefined,
       focusedId: null, sourcesOpen: false, exit: EXIT_CLOSED, actionsSeen: [], lastRun: null, http: null, mainDoneAt: null,
       rows: [], scanning: false, scanTimer: null, lastScan: null, follow: null,
+      queue: [], asked: undefined, // see queueRefresh: what waits, and what a button asked the refresh in progress for
       format: ANY_FORMAT, formats: [ANY_FORMAT],
       views: createGameCache(computeGame), // one view per title, computed again only when its data changed
     };
@@ -215,6 +216,7 @@ export function App() {
   const [format, setFormat] = useState(ANY_FORMAT); // for this session: not kept in config.json
   const [focusedId, setFocusedId] = useState(null);
   const [progress, setProgress] = useState(null);
+  const [queued, setQueued] = useState(false); // a refresh waits for the one in progress
   const [sourcesOpen, setSourcesOpen] = useState(false);
   const [music, setMusic] = useState(true);
   const [exitOpen, setExitOpen] = useState(false);
@@ -278,12 +280,27 @@ export function App() {
       ? current : {...current, titles: live.titles, firmware: live.firmwareUsed}));
   };
 
+  const setQueue = queue => {
+    live.queue = queue;
+    setQueued(queue.length > 0);
+  };
+
+  // After a refresh: the next one a button asked for meanwhile.
+  const runQueued = () => {
+    live.asked = undefined;
+    if (live.queue.length === 0) return;
+    const [titleId, ...rest] = live.queue;
+    setQueue(rest);
+    runRefresh(titleId === null ? {force: true} : {force: true, titleId}, true);
+  };
+
   // The run itself: asks the sources about the games in the list.
   const startRun = (options, manual) => {
     const startedAt = Date.now();
     // A run trims the cache to the installed games and saves it: never with an empty list.
     if (live.titles.length === 0) {
       setProgress(null);
+      setQueue([]);
       return;
     }
     const planned = plannedJobs(options, true);
@@ -298,7 +315,7 @@ export function App() {
         slowed: result.slowed, retried: result.retried, serial: result.serial, net: result.net,
         mainDoneAt: live.mainDoneAt, limits: live.http ? live.http.limits() : null};
       writeDebug();
-    });
+    }).then(runQueued);
   };
 
   // Refresh this: that game's installed version and name are read again first. A game that is no
@@ -322,19 +339,30 @@ export function App() {
     return read.present !== false;
   };
 
-  // Starts a refresh unless one is in progress. `manual` runs always leave a debug record. With
+  // Starts a refresh. While one is in progress, one that a button asked for (`force`) waits for its
+  // end, and any other is dropped. `manual` runs always leave a debug record. With
   // `rescan` the installed games are read again first (one game for a run about one game): in
   // turns of SCAN_SLICE_MS, so that the screen keeps its frames while the files are read.
   const runRefresh = useCallback((options, manual, rescan = true) => {
     const refresher = live.refresher;
-    if (!refresher || live.phase !== 'ready' || live.scanning || refresher.isRunning()) return;
+    if (!refresher || live.phase !== 'ready') return;
+    const asked = options.force ? options.titleId ?? null : undefined;
+    if (live.scanning || refresher.isRunning()) {
+      if (asked !== undefined) setQueue(queueRefresh(live.queue, asked, live.asked));
+      return;
+    }
+    live.asked = asked;
     if (!rescan) {
       startRun(options, manual);
       return;
     }
     if (typeof options.titleId === 'string') {
-      if (rescanTitle(options.titleId)) startRun(options, manual);
-      else writeDebug();
+      if (rescanTitle(options.titleId)) {
+        startRun(options, manual);
+      } else {
+        writeDebug();
+        runQueued();
+      }
       return;
     }
     const startedAt = Date.now();
@@ -413,9 +441,10 @@ export function App() {
           },
           onProgress: (done, total) => setProgress({done, total}),
           // The rest is through: the bar goes. Notes still on their way get a quiet word instead;
-          // a refresh asked for meanwhile waits for them, as for any run in progress.
+          // a refresh asked for meanwhile waits for them (see runQueued).
           onMainDone: ({at, notesLeft}) => {
             live.mainDoneAt = at;
+            live.asked = undefined;
             setProgress(notesLeft ? {phase: 'notes'} : null);
           },
         });
@@ -644,7 +673,7 @@ export function App() {
                 {totals.needFirmware > 0
                   ? <Count n={totals.needFirmware} word={totals.needFirmware === 1 ? 'NEEDS NEWER FW' : 'NEED NEWER FW'} tone="warn" />
                   : null}
-                {progress ? <Text className={progress.phase === 'notes' ? hint : head}>{progressLabel(progress)}</Text>
+                {progress || queued ? <Text className={progress && progress.phase === 'notes' && !queued ? hint : head}>{progressLabel(progress, queued)}</Text>
                   : scanFailed ? <Text className="font-num text-row text-warn tracking-[0.08em]">LOCAL SCAN FAILED</Text> : null}
               </View>
             ) : null}
