@@ -11,7 +11,9 @@ downloads, installs or links to any game content.
 
 ## What it shows
 
-- The installed version of every installed PS5 and PS4 game (read from local files only).
+- The installed version of every installed PS5 and PS4 game (read from local files only), on the
+  internal drive, an M.2 SSD or USB extended storage. Games on a USB drive leave the list while it
+  is not connected.
 - The newest version named by community version lists, with the format, region and, where a
   list gives it, size.
 - The newest official version, with its date, size and required firmware, and a "needs newer

@@ -8,6 +8,14 @@ const APP_DIR = '/user/app';
 const APPMETA_DIR = '/user/appmeta';
 const PS4_APPMETA_DIR = '/system_data/priv/appmeta';
 const PS4_APP_DB = '/system_data/priv/mms/app.db';
+// Games on another drive: M.2 (ext1) and USB extended storage (ext0). A game installed straight to
+// one of them can be missing from /user/app. `meta`: where in the two appmeta folders such a game's
+// own file is looked for, in order. USB games keep theirs under external/ (known from the PS4).
+const DRIVES = [
+  {appDir: '/mnt/ext1/user/app', meta: ['', 'external/']},
+  {appDir: '/mnt/ext0/user/app', meta: ['external/', '']},
+];
+const INTERNAL_META = [''];
 const TITLE_ID_RE = /^(PPSA|CUSA)\d{5}$/;
 const WHITESPACE_AND_CONTROL_RE = /[\s\u0000-\u001f\u007f-\u009f]/g;
 
@@ -15,23 +23,48 @@ const messageOf = error => String((error && error.message) || error);
 
 const textOrNull = value => (typeof value === 'string' && value.trim() ? value.trim() : null);
 
-function readParamJson(fs, titleId, errors) {
-  const path = `${APPMETA_DIR}/${titleId}/param.json`;
-  let text;
-  try {
-    text = fs.readFile(path);
-  } catch (error) {
-    errors.push(messageOf(error));
-    return null;
+// The installed title IDs, each with the places of its own file: {metaOf: Map, errors}. A drive that
+// is not there is no error. Throws when /user/app cannot be read: then nothing is known.
+function listInstalled(fs) {
+  const metaOf = new Map();
+  const errors = [];
+  const add = (appDir, meta) => {
+    for (const {name} of fs.readDir(appDir)) if (TITLE_ID_RE.test(name)) metaOf.set(name, meta);
+  };
+  add(APP_DIR, INTERNAL_META);
+  for (const {appDir, meta} of DRIVES) {
+    try {
+      if (fs.exists(appDir)) add(appDir, meta);
+    } catch (error) {
+      errors.push(messageOf(error));
+    }
   }
+  return {metaOf, errors};
+}
+
+// What `read` returns for the first of a title's places where it does not throw. Throws one error
+// that names every place when all of them fail.
+function readFirst(meta, read) {
+  const problems = [];
+  for (const place of meta) {
+    try {
+      return read(place);
+    } catch (error) {
+      problems.push(messageOf(error));
+    }
+  }
+  throw new Error(problems.join('; '));
+}
+
+function readParamJson(fs, path) {
+  const text = fs.readFile(path);
   try {
     const param = JSON.parse(text);
     if (param && typeof param === 'object') return param;
   } catch {
     // not JSON at all: same report as JSON of the wrong shape
   }
-  errors.push(`${path}: not a JSON object`);
-  return null;
+  throw new Error(`${path}: not a JSON object`);
 }
 
 function ps5Name(param, titleId) {
@@ -45,9 +78,14 @@ function ps5Name(param, titleId) {
   return titleId;
 }
 
-function ps5Title(fs, titleId, errors) {
-  const param = readParamJson(fs, titleId, errors);
-  if (!param) return {titleId, platform: 'ps5', name: titleId, installedVersion: null, versionFileUri: null};
+function ps5Title(fs, titleId, meta, errors) {
+  let param;
+  try {
+    param = readFirst(meta, place => readParamJson(fs, `${APPMETA_DIR}/${place}${titleId}/param.json`));
+  } catch (error) {
+    errors.push(messageOf(error));
+    return {titleId, platform: 'ps5', name: titleId, installedVersion: null, versionFileUri: null};
+  }
   const uri = typeof param.versionFileUri === 'string' ? param.versionFileUri.replace(WHITESPACE_AND_CONTROL_RE, '') : '';
   return {
     titleId,
@@ -59,9 +97,9 @@ function ps5Title(fs, titleId, errors) {
 }
 
 // → {info: what extractSfoInfo found | null, length: characters read | null, error: string | null}
-function readPs4Sfo(fs, titleId) {
+function readPs4Sfo(fs, titleId, meta) {
   try {
-    const text = fs.readFile(`${PS4_APPMETA_DIR}/${titleId}/param.sfo`);
+    const text = readFirst(meta, place => fs.readFile(`${PS4_APPMETA_DIR}/${place}${titleId}/param.sfo`));
     return {info: extractSfoInfo(text), length: text.length, error: null};
   } catch (error) {
     return {info: null, length: null, error: messageOf(error)};
@@ -97,15 +135,16 @@ function ps4Title(titleId, sfo, appDb, errors, debug) {
 
 const isPs4 = titleId => titleId.startsWith('CUSA');
 
-// The scan of these title IDs, one file per step: a title's own file each, then app.db (large:
-// read once, and only when some param.sfo gave no version) in a step of its own.
-function scanOf(fs, titleIds, {ps4AppDb = true} = {}) {
+// The scan of these title IDs, one title per step (its own file), then app.db (large: read once,
+// and only when some param.sfo gave no version) in a step of its own. `installed` is what
+// listInstalled returned; its errors are reported with the scan's own.
+function scanOf(fs, titleIds, installed, {ps4AppDb = true} = {}) {
   const read = new Map(); // titleId → {sfo} for a PS4 title, {title, errors} for a PS5 title
   let next = 0;
   let result = null;
   const needAppDb = () => ps4AppDb && titleIds.some(titleId => isPs4(titleId) && !(read.get(titleId).sfo.info && read.get(titleId).sfo.info.version));
   const finish = appDb => {
-    const errors = [];
+    const errors = [...installed.errors];
     const failed = [];
     const ps4Debug = [];
     const titles = titleIds.map(titleId => {
@@ -132,11 +171,12 @@ function scanOf(fs, titleIds, {ps4AppDb = true} = {}) {
       if (result) return true;
       if (next < titleIds.length) {
         const titleId = titleIds[next++];
+        const meta = installed.metaOf.get(titleId);
         if (isPs4(titleId)) {
-          read.set(titleId, {sfo: readPs4Sfo(fs, titleId)});
+          read.set(titleId, {sfo: readPs4Sfo(fs, titleId, meta)});
         } else {
           const errors = [];
-          read.set(titleId, {title: ps5Title(fs, titleId, errors), errors});
+          read.set(titleId, {title: ps5Title(fs, titleId, meta, errors), errors});
         }
         if (next < titleIds.length || needAppDb()) return false;
         return finish({info: {}, error: null});
@@ -149,24 +189,21 @@ function scanOf(fs, titleIds, {ps4AppDb = true} = {}) {
 
 /**
  * The scan of the installed titles in steps, for a caller that must not hold the thread for the
- * whole of it: {total, done, step, result}. `total` titles are installed; `step()` reads one file
+ * whole of it: {total, done, step, result}. `total` titles are installed; `step()` reads one title
  * and returns whether the scan is finished; `done` titles are read so far; `result()` is then what
  * scanInstalled returns plus `failed`, the IDs of the titles whose own files could not be read
- * (their entry has no name and no version). The folder list is read here, at once. Never throws.
+ * (their entry has no name and no version). The folder lists are read here, at once. Never throws.
  */
 export function createScan(fs, {ownTitleId, ps4AppDb = true} = {}) {
-  let entries;
+  let installed;
   try {
-    entries = fs.readDir(APP_DIR);
+    installed = listInstalled(fs);
   } catch (error) {
     const result = {titles: [], errors: [messageOf(error)], debug: {ps4: []}, failed: []};
     return {total: 0, done: 0, step: () => true, result: () => result};
   }
-  const titleIds = entries
-    .map(entry => entry.name)
-    .filter(name => TITLE_ID_RE.test(name) && name !== ownTitleId)
-    .sort();
-  return scanOf(fs, titleIds, {ps4AppDb});
+  const titleIds = [...installed.metaOf.keys()].filter(titleId => titleId !== ownTitleId).sort();
+  return scanOf(fs, titleIds, installed, {ps4AppDb});
 }
 
 // → {titles: InstalledTitle[] sorted by title ID, errors: string[],
@@ -185,20 +222,21 @@ export function scanInstalled(fs, options) {
 /**
  * One installed title read again, as the scan reads it: {present, title, errors, debug, failed}.
  * `present` is false when the title is no longer installed (`title` is then null and nothing of it
- * is read) and null when the folder list could not be read, so that nothing is known. `failed`:
- * the title's own files could not be read, or the folder list. Never throws.
+ * is read) and null when a folder list it may be in could not be read, so that nothing is known.
+ * `failed`: the title's own files could not be read, or that folder list. Never throws.
  */
 export function scanTitle(fs, titleId, {ps4AppDb = true} = {}) {
-  let entries;
+  let installed;
   try {
-    entries = fs.readDir(APP_DIR);
+    installed = listInstalled(fs);
   } catch (error) {
     return {present: null, title: null, errors: [messageOf(error)], debug: {ps4: []}, failed: true};
   }
-  if (typeof titleId !== 'string' || !TITLE_ID_RE.test(titleId) || !entries.some(entry => entry.name === titleId)) {
-    return {present: false, title: null, errors: [], debug: {ps4: []}, failed: false};
+  if (!installed.metaOf.has(titleId)) {
+    const unknown = installed.errors.length > 0; // it may be on the drive that could not be read
+    return {present: unknown ? null : false, title: null, errors: installed.errors, debug: {ps4: []}, failed: unknown};
   }
-  const scan = scanOf(fs, [titleId], {ps4AppDb});
+  const scan = scanOf(fs, [titleId], installed, {ps4AppDb});
   while (!scan.step()) {
     // its own file, then app.db when that is needed
   }

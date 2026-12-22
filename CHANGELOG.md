@@ -1,5 +1,12 @@
 # Changelog
 
+## 01.000.003
+
+- Games on an M.2 SSD or on USB extended storage are listed too. Only the internal app folder was
+  read before, so a game installed straight to another drive could be missing (issue #1).
+- USB extended storage is not tested with a real drive yet. If your USB games are still missing,
+  please say so in issue #1.
+
 ## 01.000.002
 
 - Requests use HTTP/2 where a site offers it, and HTTP/1.1 otherwise. The console build now

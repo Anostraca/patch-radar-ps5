@@ -1,1 +1,1 @@
-{"name":"patch-radar","version":"1.0.2","description":"PS5 homebrew app that shows where newer versions of installed games are listed. Version checker only: no downloads.","private":true,"type":"module","license":"GPL-3.0-or-later","scripts":{"test":"node --test tests/"}}
+{"name":"patch-radar","version":"1.0.3","description":"PS5 homebrew app that shows where newer versions of installed games are listed. Version checker only: no downloads.","private":true,"type":"module","license":"GPL-3.0-or-later","scripts":{"test":"node --test tests/"}}
