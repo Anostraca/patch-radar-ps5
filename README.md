@@ -58,8 +58,8 @@ See [DISCLAIMER.md](DISCLAIMER.md) for the full position.
   homebrew titles from `/data/homebrew`. Patch Radar provides no jailbreak, exploit or other
   circumvention tool.
 - A network connection on the console.
-- Tested on a PS5 Pro with firmware 13.60. Support for 14.00 to 14.42 is in beta, not yet tested on a
-  console.
+- Tested on a PS5 Pro with firmware 13.60, and by a user on 14.42. The other versions from 14.00 on
+  are supported too, but not tested on a console. Versions after 14.42 are not supported yet.
 
 ## Install
 
@@ -233,9 +233,7 @@ and applies nine local patches to the framework and its payload SDK:
    HTTP/2 too; downloads to disk stay on HTTP/1.1.
 9. **Firmware 14.x**: the payload SDK's start-up code (`crt1.o`) is built again from the SDK's own
    source at the pinned release, with the kernel addresses of firmware 14.00 to 14.42 from its later
-   source. Without them the file-access helper ends at once on 14.x. This replaces a file in the
-   toolchain folder: give a build of another branch its own `PATCH_RADAR_TOOLCHAIN`, or it gets the
-   file too.
+   source. Without them the file-access helper ends at once on 14.x.
 
 `build.sh` refuses to build when any patch is missing. The setup script is safe to run again.
 Patches 2 to 8 are recognised by marker comments that keep the project's earlier name
