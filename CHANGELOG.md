@@ -1,5 +1,18 @@
 # Changelog
 
+## 01.000.006
+
+- New source `padrino`, on by default: a community version list with titles and versions the
+  other lists do not have. It can be switched off on the Sources screen like every other source.
+- `superpsx`: a game is found when the site also lists another game whose name starts with the
+  same words. ELDEN RING was passed over because of Elden Ring Nightreign. The first check after
+  the update may read the site's whole listing once more (about 4 to 6 minutes, in the background).
+- The `official-sony` source is gone. It was off by default; `official-prospero` and
+  `official-orbis` show the official versions. Its entry in an existing `sources.json` is ignored.
+- The release files no longer carry folder names of the computer they were built on.
+- Firmware 14.x still does not work in this version. Support for it is in beta (issue #2): the test
+  build 01.000.005 has it, this version does not.
+
 ## 01.000.004
 
 - Triangle and Square work while a refresh is in progress: the refresh they ask for is shown as

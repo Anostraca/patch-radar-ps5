@@ -1,6 +1,6 @@
 # Store submission
 
-Facts for listing Patch Radar (title ID `PPSA99562`, version `01.000.004`) in ProsperoStore and
+Facts for listing Patch Radar (title ID `PPSA99562`, version `01.000.006`) in ProsperoStore and
 RecompStore. Repository: `https://github.com/Anostraca/patch-radar-ps5`.
 
 ## Assets
@@ -20,7 +20,7 @@ already have the tile.
 
 ## Release steps
 
-1. Set the version in `app/app.json` (`01.000.004`). The build writes it as `contentVersion`
+1. Set the version in `app/app.json` (`01.000.006`). The build writes it as `contentVersion`
    into `sce_sys/param.json`, together with `titleId`.
 2. `npm test`, then `scripts/make-release.sh` (it runs `scripts/build.sh`). Output:
    `release/PPSA99562.zip`, whose top folder is `PPSA99562/` (`eboot.bin`, `sce_sys/param.json`,
@@ -31,7 +31,7 @@ already have the tile.
    `release/PatchRadar-PPSA99562.ffpkg` and `release/PatchRadar-PPSA99562.exfat` (images are
    not accepted by ProsperoStore).
    `--strip-unused-helpers` leaves the framework helpers the app never opens out of the zip.
-4. Commit, tag the built commit `01.000.004`, push, and publish a GitHub release for that tag
+4. Commit, tag the built commit `01.000.006`, push, and publish a GitHub release for that tag
    with `PPSA99562.zip` attached. Write the release notes from `CHANGELOG.md`.
 5. The sha256 (lowercase hex) is printed by `make-release.sh` and kept in `release/SHA256SUMS`:
    `SHA256_OF_ZIP`. GitHub also shows the digest on the release page.
@@ -60,11 +60,11 @@ Draft record:
   "description": "Shows whether newer versions of your installed games exist, with official dates, sizes and firmware needs; it reads version data only and never downloads anything.",
   "license": "GPL-3.0",
   "author": "Anostraca",
-  "version": "01.000.004",
+  "version": "01.000.006",
   "source_repo": "https://github.com/Anostraca/patch-radar-ps5",
-  "artifact_url": "https://github.com/Anostraca/patch-radar-ps5/releases/download/01.000.004/PPSA99562.zip",
+  "artifact_url": "https://github.com/Anostraca/patch-radar-ps5/releases/download/01.000.006/PPSA99562.zip",
   "sha256": "SHA256_OF_ZIP",
-  "icon_url": "https://raw.githubusercontent.com/Anostraca/patch-radar-ps5/01.000.004/app/sce_sys/icon0.png"
+  "icon_url": "https://raw.githubusercontent.com/Anostraca/patch-radar-ps5/01.000.006/app/sce_sys/icon0.png"
 }
 ```
 
@@ -87,7 +87,7 @@ scanned on VirusTotal. House rule: "No links to ROMs, ISOs, game files or anythi
 | GitHub repo | `https://github.com/Anostraca/patch-radar-ps5` |
 | Category | Tools |
 | Title ID | PPSA99562 |
-| Version | 01.000.004 |
+| Version | 01.000.006 |
 | Release file pattern | `PPSA99562.zip` |
 | Blurb (≤160) | Know when newer versions of your installed games exist. Version data only: no downloads, no download links. |
 | Description (≤6000) | below |
@@ -106,9 +106,8 @@ Description:
 >
 > It is a version checker, not a store: it never downloads, installs or links to game content,
 > stores no download links, and only looks at games you have installed. Every source is
-> optional and can be switched on or off on the Sources screen; one more source is
-> available but off by default. The list is drawn from a local cache and refreshed in
-> the background every hour, or on request.
+> optional and can be switched on or off on the Sources screen. The list is drawn from a
+> local cache and refreshed in the background every hour, or on request.
 >
 > Requires a console that already runs homebrew. Free software under GPL-3.0-or-later, provided
 > as is, without warranty. Not affiliated with Sony Interactive Entertainment or with any source.
