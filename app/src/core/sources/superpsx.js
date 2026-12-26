@@ -26,6 +26,8 @@
 //      name must be the installed one followed by words that end in "Edition". A number after
 //      the name is another game. Two posts under the very name: no proposal. One post under the
 //      name and one edition: the first, then the second if the first is not the title's page.
+//      Words between the name and the edition ("<name> Nightfall Deluxe Edition") are more often
+//      another game's name: such a post is only proposed when there is no plain edition.
 //   3. Confirm. The game's page is read (the one confirmed earlier, or the proposed ones in
 //      turn). Its "Version" field must state the installed title ID; otherwise it is not the
 //      title's page. A proposed page of another layout is not the title's page either, and the
@@ -54,6 +56,9 @@ const PLATFORMS = ['ps5', 'ps4'];
 const FULL_CAP = 250; // listing pages per platform in one run, whatever the pagination says
 const NEWS_CAP = 15; // listing pages per platform when only looking for what changed
 const MARKS = 3; // posts at the head of a listing that are remembered, by number
+// Stored with the markers. Markers of another number do not count, so the listings are walked whole
+// once more: raise it when propose or finish would now pick a post that an earlier walk passed over.
+const MATCH_RULES = 2;
 const MAX_CARDS = 100; // entries taken from one listing page
 const NAME_MAX = 200;
 const NAME_WORDS = 20;
@@ -391,7 +396,7 @@ function cleanMarks(marks) {
 /**
  * The index phase of one run. `titles` are the installed titles this run asks the source about,
  * `entryOf(titleId)` gives what the cache holds for one, `seen` the stored markers
- * ({ps5: [post numbers], ps4: [...]}), `installed` all installed titles the source applies to
+ * ({ps5: [post numbers], ps4: [...], rules}), `installed` all installed titles the source applies to
  * (when left out: `titles`). Throws when the source's address is not one this adapter asks.
  *   left()          listing pages still to read, as far as known
  *   step(http)      reads the next one
@@ -412,9 +417,9 @@ function cleanMarks(marks) {
 function createCrawl(source, titles, entryOf, seen, installed) {
   const origin = originOf(source);
   const host = hostOf(origin);
-  const oldMarks = isObject(seen) ? seen : {};
+  const oldMarks = isObject(seen) && seen.rules === MATCH_RULES ? seen : {};
   const walks = [];
-  const proposals = new Map(); // titleId → {exact: [post], edition: [post]}
+  const proposals = new Map(); // titleId → {exact: [post], edition: [post], longer: [post]}
   const paths = new Map(); // titleId → [path], for the listings walked to their end
   const newMarks = {};
   const checks = {matched: 0, withVersion: 0, noUpdateField: 0, updateUnparsed: 0, labels: [], otherLabels: 0, shapes: []};
@@ -450,19 +455,22 @@ function createCrawl(source, titles, entryOf, seen, installed) {
 
   function propose(walk, post) {
     const words = listedWords(post.name);
+    const plain = nameKeys(post.name); // without the platform and the edition
     for (let n = words.length; n >= 1; n--) {
-      const ids = walk.wanted.get(words.slice(0, n).join(' '));
+      const name = words.slice(0, n).join(' ');
+      const ids = walk.wanted.get(name);
       if (ids === undefined) continue;
-      // What follows the name: nothing, or an edition. A number there is a sequel.
+      // What follows the name: nothing, an edition, or more words before the edition. A number
+      // there is a sequel.
       let kind = 'exact';
       if (n < words.length) {
         if (words[words.length - 1] !== 'edition' || DIGITS.test(words[n])) continue;
-        kind = 'edition';
+        kind = plain.indexOf(name) !== -1 ? 'edition' : 'longer';
       }
       for (const titleId of ids) {
         let lists = proposals.get(titleId);
         if (lists === undefined) {
-          lists = {exact: [], edition: []};
+          lists = {exact: [], edition: [], longer: []};
           proposals.set(titleId, lists);
         }
         // The listing moves while it is walked: the same post may come by twice.
@@ -481,7 +489,8 @@ function createCrawl(source, titles, entryOf, seen, installed) {
         // knows which, and an edition is not asked instead.
         if (lists.exact.length > 1) continue;
         const picks = lists.exact.map(post => post.path);
-        if (lists.edition.length === 1 && picks.indexOf(lists.edition[0].path) === -1) picks.push(lists.edition[0].path);
+        const editions = lists.edition.length > 0 ? lists.edition : lists.longer;
+        if (editions.length === 1 && picks.indexOf(editions[0].path) === -1) picks.push(editions[0].path);
         if (picks.length > 0) paths.set(titleId, picks);
       }
     }
@@ -582,6 +591,7 @@ function createCrawl(source, titles, entryOf, seen, installed) {
         const kept = newMarks[platform] || cleanMarks(oldMarks[platform]);
         if (kept.length > 0) marks[platform] = kept;
       }
+      if (Object.keys(marks).length > 0) marks.rules = MATCH_RULES;
       return marks;
     },
   };

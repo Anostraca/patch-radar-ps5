@@ -25,7 +25,7 @@ const CRAWL = {id: 'superpsx', type: 'listing-crawl', enabled: true, url: SITE, 
 
 // The diagnostic of a run that confirmed no game page.
 const NO_PAGES = {matched: 0, withVersion: 0, noUpdateField: 0, updateUnparsed: 0, labels: [], otherLabels: 0, shapes: []};
-const game = (titleId, name, fields = {}) => ({titleId, platform: titleId.startsWith('CUSA') ? 'ps4' : 'ps5', name, installedVersion: '01.000.000', versionFileUri: null, ...fields});
+const game = (titleId, name, fields = {}) => ({titleId, platform: titleId.startsWith('CUSA') ? 'ps4' : 'ps5', name, installedVersion: '01.000.000', ...fields});
 const html = body => ({status: 200, headers: {'content-type': 'text/html; charset=UTF-8'}, body});
 const page = (platform, n) => CATEGORY[platform] + (n === 1 ? '' : `page/${n}/`);
 const isListing = path => path.startsWith('/category/');
@@ -245,7 +245,7 @@ test('first run: both listings are walked to their end, then only the pages of m
     etag: null,
     error: null,
     gaveUp: false,
-    seen: {ps5: lib.ps5.slice(0, 3).map(p => p.id), ps4: lib.ps4.slice(0, 3).map(p => p.id)},
+    seen: {ps5: lib.ps5.slice(0, 3).map(p => p.id), ps4: lib.ps4.slice(0, 3).map(p => p.id), rules: 2},
     // three pages confirmed, each with a version
     diag: {matched: 3, withVersion: 3, noUpdateField: 0, updateUnparsed: 0, labels: [], otherLabels: 0, shapes: []},
   });
@@ -262,6 +262,33 @@ test('first run: a sequel, a name with two posts and a post without a match prop
     assert.ok(entry.okAt > 0);
   }
   for (const unasked of [lib.p5.comet2, lib.p5.paperA, lib.p5.paperB]) assert.equal(env.asked.includes(`/${unasked.slug}/`), false);
+});
+
+test('match: a plain edition of the name wins over an edition with more words, which is another game', async () => {
+  // As the site lists them: "<name> Deluxe Edition" next to "<name> Nightfall Deluxe Edition". Both
+  // used to count as an edition of the first game, two of them, so neither was read.
+  const own = post('ps5', 'AMBER RING Deluxe Edition', {tid: 'PPSA10001', update: 'v01.018.001'});
+  const other = post('ps5', 'Amber Ring Nightfall Deluxe Edition', {tid: 'PPSA10002', update: 'v01.003.004'});
+  for (const ps5 of [[own, other], [other, own]]) {
+    const env = world({ps5: [...ps5, ...fillers('ps5', 5)], titles: [game('PPSA10001', 'AMBER RING'), game('PPSA10002', 'AMBER RING NIGHTFALL')]});
+    await env.run();
+    assert.deepEqual(env.entry('PPSA10001').releases.map(r => r.version), ['v01.018.001']);
+    assert.deepEqual(env.entry('PPSA10002').releases.map(r => r.version), ['v01.003.004']);
+    assert.deepEqual(env.asked.filter(path => !isListing(path)).sort(), [own, other].map(p => `/${p.slug}/`).sort(), 'each page once');
+  }
+
+  // Without a plain edition the longer one is proposed as before, and its page decides.
+  const alone = world({ps5: [other, ...fillers('ps5', 5)], titles: [game('PPSA10002', 'Amber Ring')]});
+  await alone.run();
+  assert.deepEqual(alone.entry('PPSA10002').releases.map(r => r.version), ['v01.003.004']);
+
+  // Two plain editions, or two longer ones: nobody knows which, no page is read.
+  for (const names of [['Amber Ring Deluxe Edition', 'Amber Ring Ultimate Edition'], ['Amber Ring Nightfall Edition', 'Amber Ring Daybreak Edition']]) {
+    const env = world({ps5: [...names.map(name => post('ps5', name, {tid: 'PPSA10001'})), ...fillers('ps5', 5)], titles: [game('PPSA10001', 'Amber Ring')]});
+    await env.run();
+    assert.deepEqual(env.entry('PPSA10001').releases, []);
+    assert.equal(env.asked.every(isListing), true);
+  }
 });
 
 test('platforms: a PS4 install is only matched against PS4 posts, a PS5 install against PS5 posts', async () => {
@@ -370,6 +397,33 @@ test('later run: markers that never come by end the walk at its cap; a newly ins
   assert.deepEqual(env.asked.filter(isListing), [page('ps5', 1), page('ps5', 2), page('ps5', 3)]);
 });
 
+test('later run: markers stored by a build with other matching rules do not count: the listing is walked whole once more', async () => {
+  // An update of the app: the game was looked for and passed over, and its post is far behind the head.
+  const own = post('ps5', 'Amber Ring Deluxe Edition', {tid: 'PPSA10001', update: 'v01.018.001'});
+  const env = world({ps5: [...fillers('ps5', 40), own, ...fillers('ps5', 4, 700)], titles: [game('PPSA10001', 'Amber Ring'), game('PPSA10009', 'Not Listed')]});
+  await env.run();
+  const whole = [1, 2, 3].map(n => page('ps5', n));
+  assert.deepEqual(env.asked.filter(isListing), whole);
+  const {rules, ...oldMarks} = env.health().seen;
+  assert.equal(rules, 2);
+  const {path, ...passedOver} = env.entry('PPSA10001');
+  assert.equal(path, `/${own.slug}/`);
+  env.current = {...env.current,
+    sources: {superpsx: {...env.health(), seen: oldMarks}},
+    titles: {...env.current.titles, PPSA10001: {superpsx: {...passedOver, releases: []}}}};
+
+  await env.later(25);
+  await env.run();
+  assert.deepEqual(env.asked.filter(isListing), whole);
+  assert.deepEqual(env.entry('PPSA10001').releases.map(r => r.version), ['v01.018.001']);
+  assert.deepEqual(env.health().seen, {...oldMarks, rules: 2});
+
+  // Once: the next run stops at the markers again.
+  await env.later(25);
+  await env.run();
+  assert.deepEqual(env.asked.filter(isListing), [page('ps5', 1)]);
+});
+
 test('page cap: a listing that claims 400 pages, and never ends, is left after 250', async () => {
   const env = world({ps5: fillers('ps5', 60), pages: 400, titles: [game('PPSA11111', 'Lantern Keepers')]});
   const result = await env.run();
@@ -410,7 +464,7 @@ test('a listing page without entries, or a missing one, before the last page nam
   await env.run();
   assert.deepEqual(env.asked.filter(isListing), [1, 2, 3, 4].map(n => page('ps5', n)));
   assert.deepEqual(env.entry('PPSA10001').releases.map(r => r.version), ['v01.003.000']);
-  assert.deepEqual(env.health().seen, {ps5: ps5.slice(0, 3).map(p => p.id)});
+  assert.deepEqual(env.health().seen, {ps5: ps5.slice(0, 3).map(p => p.id), rules: 2});
 });
 
 // ---------------------------------------------------------------- progress
@@ -898,7 +952,7 @@ test('a proposed page of another layout: said for the run, its path not kept, an
   assert.deepEqual(result.failedSources, ['superpsx']);
   assert.deepEqual(env.entry('PPSA10001'), {checkedAt: env.entry('PPSA10001').checkedAt, okAt: 0, error: 'unexpected game page layout'});
   assert.equal(env.health().gaveUp, false);
-  assert.deepEqual(env.health().seen, {ps5: env.site.ps5.slice(0, 3).map(p => p.id)});
+  assert.deepEqual(env.health().seen, {ps5: env.site.ps5.slice(0, 3).map(p => p.id), rules: 2});
 
   // day 2: the title is back in the walk (a short one: it was looked for before)
   await env.later(25);
@@ -1000,7 +1054,7 @@ test('a run for some titles compares every installed title without a page, so no
     assert.deepEqual(env.entry('PPSA20002').releases, []);
     assert.equal(result.done, 4 + 2);
     assert.deepEqual(env.progress[env.progress.length - 1], [6, 6]);
-    assert.deepEqual(env.health().seen, {ps5: env.site.ps5.slice(0, 3).map(p => p.id)}, 'and so the markers may move');
+    assert.deepEqual(env.health().seen, {ps5: env.site.ps5.slice(0, 3).map(p => p.id), rules: 2}, 'and so the markers may move');
   }
 });
 
@@ -1081,7 +1135,7 @@ test('a title whose page is gone was not compared in that run\'s walk: the marke
   await env.run();
   assert.deepEqual(env.entry('PPSA11111').releases.map(r => r.version), ['v01.006.000']);
   assert.equal(env.entry('PPSA11111').path, `/${moved.slug}/`);
-  assert.deepEqual(env.health().seen, {ps5: env.site.ps5.slice(0, 3).map(p => p.id)}, 'now they move');
+  assert.deepEqual(env.health().seen, {ps5: env.site.ps5.slice(0, 3).map(p => p.id), rules: 2}, 'now they move');
 });
 
 // ---------------------------------------------------------------- the version diagnostic
