@@ -139,21 +139,24 @@ h2_built() {
     [ -f "$H2/out/lib/$lib" ] && grep -qxF "$lib $(sha256_of "$H2/out/lib/$lib")" "$stamp" || return 1
   done
 }
+# Unpack the framework's pinned payload SDK when it is missing.
+ensure_sdk() {
+  [ ! -x "$PS5_SDK/bin/prospero-lld" ] || return 0
+  need unzip
+  [ -f "$D/sdk.zip" ] || download "$(lock_value sdk.url)" "$D/sdk.zip" "$(lock_value sdk.sha256)"
+  [ "$(sha256_of "$D/sdk.zip")" = "$(lock_value sdk.sha256)" ] \
+    || die "$D/sdk.zip does not match the sha256 in dependencies.lock.json"
+  unzip -q -o "$D/sdk.zip" -d "$D/sdk" || die "cannot unpack $D/sdk.zip"
+  chmod +x "$PS5_SDK"/bin/*
+  [ -x "$PS5_SDK/bin/prospero-lld" ] || die "$D/sdk.zip has an unexpected layout"
+}
 if ! h2_built; then
   need make
   need cmake
   # The SDK and the pacbrew archive are the framework's own pinned downloads; a fresh checkout gets
   # them here, exactly as its build would (same URL, same sha256, same place). Both are checked
   # against dependencies.lock.json before anything in them is used.
-  if [ ! -x "$PS5_SDK/bin/prospero-lld" ]; then
-    need unzip
-    [ -f "$D/sdk.zip" ] || download "$(lock_value sdk.url)" "$D/sdk.zip" "$(lock_value sdk.sha256)"
-    [ "$(sha256_of "$D/sdk.zip")" = "$(lock_value sdk.sha256)" ] \
-      || die "http2 libraries: $D/sdk.zip does not match the sha256 in dependencies.lock.json"
-    unzip -q -o "$D/sdk.zip" -d "$D/sdk" || die "cannot unpack $D/sdk.zip"
-    chmod +x "$PS5_SDK"/bin/*
-    [ -x "$PS5_SDK/bin/prospero-lld" ] || die "http2 libraries: $D/sdk.zip has an unexpected layout"
-  fi
+  ensure_sdk
   [ -f "$PORTS_ARCHIVE" ] || download "$(lock_value networkPorts.url)" "$PORTS_ARCHIVE" "$(lock_value networkPorts.sha256)"
   [ "$(sha256_of "$PORTS_ARCHIVE")" = "$(lock_value networkPorts.sha256)" ] \
     || die "http2 libraries: $PORTS_ARCHIVE does not match the sha256 in dependencies.lock.json"
@@ -228,6 +231,78 @@ if ! h2_built; then
   rm -rf "$H2/out" && mv "$H2/out.tmp" "$H2/out"
   rm -rf "$B"
   h2_built || die "http2 libraries: $H2/out does not match its stamp after the build"
+fi
+
+# --- payload SDK start-up code: firmware 14.x ------------------------------------------------
+# lapy.elf, the helper that gets the title its file-system access, starts with the SDK's crt1.o,
+# whose table of kernel addresses per firmware ends at 13.60 in the pinned SDK (0.42). On a firmware
+# that is not in the table the helper ends before its main() and the title reads nothing (issue #2).
+# This builds crt1.o again from the SDK's own source at the same release, with the 14.x entry of the
+# SDK's later source (commit dfcd88c, 14.00 to 14.42; no release has all of it yet), and puts it in
+# place of the unpacked SDK's crt1.o. Without the entry the same build gives the released crt1.o's
+# code, instruction for instruction (checked with LLVM 18.1.8). Skipped when $CRT/.complete names the
+# same inputs and the SDK's crt1.o still hashes to the value it recorded. scripts/build.sh reads
+# CRT_RECIPE and SDK_SRC_REV from this file. Bump CRT_RECIPE whenever the entry below changes; drop
+# this step once the framework pins an SDK that knows these firmwares.
+CRT=$T/sdk-crt
+CRT_RECIPE=1
+SDK_SRC_URL=https://github.com/ps5-payload-dev/sdk.git
+SDK_SRC_VERSION=0.42
+SDK_SRC_REV=4eb701204fc3f8d31e84cf8ca272974e2be9c867
+CRT1=$PS5_SDK/target/lib/crt1.o
+CRT_INPUTS=$(printf '%s\n' "recipe $CRT_RECIPE" "source $SDK_SRC_REV" "llvm $LLVM_MAJOR")
+crt_built() {
+  [ -f "$CRT/.complete" ] && [ -f "$CRT1" ] && [ "$(head -n 3 "$CRT/.complete")" = "$CRT_INPUTS" ] \
+    && grep -qxF "crt1.o $(sha256_of "$CRT1")" "$CRT/.complete"
+}
+if ! crt_built; then
+  need make
+  [ "$(lock_value sdk.version)" = "$SDK_SRC_VERSION" ] \
+    || die "sdk crt: the framework pins SDK $(lock_value sdk.version), this step is for $SDK_SRC_VERSION"
+  ensure_sdk
+  echo "building the payload SDK's crt1.o with firmware 14.x"
+  rm -rf "$CRT"
+  git init -q "$CRT/src" && git -C "$CRT/src" fetch -q --depth 1 "$SDK_SRC_URL" "$SDK_SRC_REV" \
+    && git -C "$CRT/src" checkout -q --detach "$SDK_SRC_REV" \
+    || die "sdk crt: cannot fetch commit $SDK_SRC_REV from $SDK_SRC_URL"
+  perl - "$CRT/src/crt/kernel.c" <<'PERL' || die "sdk crt: the end of the firmware table was not found exactly once in crt/kernel.c"
+my ($file) = @ARGV;
+local $/;
+open(my $in, '<', $file) or die "cannot read $file\n";
+my $source = <$in>;
+close $in;
+my $entry = <<'C';
+  case 0x14000000:
+  case 0x14100000:
+  case 0x14200000:
+  case 0x14220000:
+  case 0x14230000:
+  case 0x14400000:
+  case 0x14420000:
+    KERNEL_ADDRESS_TEXT_BASE        = KERNEL_ADDRESS_DATA_BASE - 0x0CE0000;
+    KERNEL_ADDRESS_ALLPROC          = KERNEL_ADDRESS_DATA_BASE + 0x28D9EA0;
+    KERNEL_ADDRESS_SECURITY_FLAGS   = KERNEL_ADDRESS_DATA_BASE + 0x0DA4064;
+    KERNEL_ADDRESS_ROOTVNODE        = KERNEL_ADDRESS_DATA_BASE + 0x315B510;
+    KERNEL_ADDRESS_BUS_DATA_DEVICES = KERNEL_ADDRESS_DATA_BASE + 0x20A8878;
+    KERNEL_OFFSET_VMSPACE_P_ROOT    = 0x1d0;
+    KERNEL_OFFSET_VMSPACE_VM_PMAP   = 0x2e8;
+    break;
+
+C
+exit 3 if index($source, 'case 0x14') >= 0;
+my $count = ($source =~ s/^(?=  default:\n    return -ENOSYS;\n)/$entry/mg);
+exit 3 unless $count && $count == 1;
+open(my $out, '>', $file) or die "cannot write $file\n";
+print $out $source;
+close $out or die "cannot write $file\n";
+PERL
+  (
+    unset DESTDIR CFLAGS CXXFLAGS CPPFLAGS LDFLAGS LIBS CPATH C_INCLUDE_PATH LIBRARY_PATH
+    make -C "$CRT/src/crt" LLVM_CONFIG="$LLVM_BIN/llvm-config" crt1.o >"$CRT/build.log" 2>&1
+  ) || die "sdk crt: the build failed; see $CRT/build.log"
+  cp "$CRT/src/crt/crt1.o" "$CRT1" || die "sdk crt: cannot replace $CRT1"
+  { printf '%s\n' "$CRT_INPUTS"; printf 'crt1.o %s\n' "$(sha256_of "$CRT1")"; } > "$CRT/.complete"
+  crt_built || die "sdk crt: $CRT1 does not match its stamp after the build"
 fi
 
 # --- data-root patch: the framework writes its cache and app.log under /data/patch-radar ---

@@ -1,5 +1,12 @@
 # Changelog
 
+## 01.000.007 (beta)
+
+- Firmware 14.00 to 14.42: the helper that gets the app its file access ended at once on these
+  firmwares, so the app said that it cannot read installed games although the jailbreak was
+  running (issue #2). Not tested on a 14.x console yet: please report in issue #2.
+- That message now also names an unsupported firmware as a possible cause.
+
 ## 01.000.006
 
 - New source `padrino`, on by default: a community version list with titles and versions the

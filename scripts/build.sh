@@ -91,8 +91,23 @@ http2_unpatched() {
   return 1
 }
 
+# The payload SDK's crt1.o that setup-toolchain.sh builds with the firmware 14.x addresses; without it
+# lapy.elf ends at once on 14.x and the title gets no file access. Unpatched: a stamp that does not
+# name the pinned recipe and source revision, or a crt1.o that is not the one the stamp recorded.
+CRT_STAMP=$T/sdk-crt/.complete
+CRT1=$R/.deps/sdk/ps5-payload-sdk/target/lib/crt1.o
+CRT_RECIPE=$(pinned CRT_RECIPE)
+SDK_SRC_REV=$(pinned SDK_SRC_REV)
+crt_unpatched() {
+  [ -n "$CRT_RECIPE" ] && [ -n "$SDK_SRC_REV" ] && [ -f "$CRT1" ] || return 0
+  grep -qx "recipe $CRT_RECIPE" "$CRT_STAMP" 2>/dev/null || return 0
+  grep -qx "source $SDK_SRC_REV" "$CRT_STAMP" || return 0
+  grep -qxF "crt1.o $(shasum -a 256 "$CRT1" | cut -d' ' -f1)" "$CRT_STAMP" || return 0
+  return 1
+}
+
 # Setup check: a missing checkout or venv, or a checkout without one of the patches, is prepared first.
-if [ ! -d "$R" ] || [ ! -x "$R/.venv/bin/python3" ] || unpatched || firmware_unpatched || pool_unpatched || stats_unpatched || loop_unpatched || utc_unpatched || client_unpatched || http2_unpatched; then
+if [ ! -d "$R" ] || [ ! -x "$R/.venv/bin/python3" ] || unpatched || firmware_unpatched || pool_unpatched || stats_unpatched || loop_unpatched || utc_unpatched || client_unpatched || http2_unpatched || crt_unpatched; then
   "$HERE/setup-toolchain.sh"
 fi
 if unpatched; then
@@ -134,6 +149,11 @@ if http2_unpatched; then
   echo "build: ${HTTP2_PATCHED[*]} lack the http2 patch (v2), or $T/http2/out does not hold the libcurl.a and" >&2
   echo "build: libnghttp2.a pinned in setup-toolchain.sh, after setup-toolchain.sh; the title would not speak" >&2
   echo "build: HTTP/2 as pinned, so nothing was built" >&2
+  exit 1
+fi
+if crt_unpatched; then
+  echo "build: $CRT1 is not the one setup-toolchain.sh builds with firmware 14.x;" >&2
+  echo "build: the title would have no file access on 14.x, so nothing was built" >&2
   exit 1
 fi
 # The JS client (app/src/core/http.js, MAX_IN_FLIGHT) and the native request pool must be as wide as

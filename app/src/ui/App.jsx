@@ -41,7 +41,7 @@ const SCAN_SLICE_MS = 6;
 const DEBUG_NAME = 'debug';
 const MESSAGE_BYTES = 200;
 
-const SCAN_FAILED_TEXT = 'Cannot read installed games. Is the jailbreak chain running?';
+const SCAN_FAILED_TEXT = 'Cannot read installed games: no file access. The jailbreak may not be running, or this version may not support your firmware.';
 const NO_GAMES_TEXT = 'No installed games found.';
 
 // Labels are in the numeral face, in capitals with wide spacing; only a count carries a colour.

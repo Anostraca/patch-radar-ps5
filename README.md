@@ -58,8 +58,8 @@ See [DISCLAIMER.md](DISCLAIMER.md) for the full position.
   homebrew titles from `/data/homebrew`. Patch Radar provides no jailbreak, exploit or other
   circumvention tool.
 - A network connection on the console.
-- Tested on a PS5 Pro with firmware 13.60. Firmware 14.x does not work in this version; support for
-  14.00 to 14.42 is in the beta on the releases page, not yet tested on a console.
+- Tested on a PS5 Pro with firmware 13.60. Support for 14.00 to 14.42 is in beta, not yet tested on a
+  console.
 
 ## Install
 
@@ -212,7 +212,7 @@ The toolchain lives outside the project, in `$PATCH_RADAR_TOOLCHAIN` (default
 `7ebb91f44707f7d5e5728bdc7e5bb0f177021e3b`, fetches two framework dependencies whose original
 URLs are gone from a mirror, builds libnghttp2 1.71.0 and libcurl 8.18.0 with HTTP/2 for the
 console from their release tarballs (pinned by sha256, built in `$PATCH_RADAR_TOOLCHAIN/http2`),
-and applies eight local patches to the framework:
+and applies nine local patches to the framework and its payload SDK:
 
 1. **Data root**: the framework's cache and log go to `/data/patch-radar`.
 2. **Firmware detection**: the console's own firmware version is reported.
@@ -231,6 +231,11 @@ and applies eight local patches to the framework:
    and libnghttp2 built above instead of the framework's libcurl, which has no HTTP/2. The
    framework's image loading and ranged fetches share the same transport setup, so they negotiate
    HTTP/2 too; downloads to disk stay on HTTP/1.1.
+9. **Firmware 14.x**: the payload SDK's start-up code (`crt1.o`) is built again from the SDK's own
+   source at the pinned release, with the kernel addresses of firmware 14.00 to 14.42 from its later
+   source. Without them the file-access helper ends at once on 14.x. This replaces a file in the
+   toolchain folder: give a build of another branch its own `PATCH_RADAR_TOOLCHAIN`, or it gets the
+   file too.
 
 `build.sh` refuses to build when any patch is missing. The setup script is safe to run again.
 Patches 2 to 8 are recognised by marker comments that keep the project's earlier name
