@@ -96,10 +96,9 @@ test('scan lists installed PS5 and PS4 titles sorted by title ID', () => {
   const {titles, errors} = scanInstalled(fs, {ownTitleId: 'PPSA99562'});
   assert.deepEqual(titles.map(t => t.titleId), ['CUSA90002', 'PPSA00001', 'PPSA03311', 'PPSA21704']);
   const kcd = titles.find(t => t.titleId === 'PPSA21704');
-  assert.deepEqual(kcd, {titleId: 'PPSA21704', platform: 'ps5', name: 'Kingdom Come: Deliverance II', installedVersion: '01.052.000', versionFileUri: 'https://example.invalid/v.xml'});
-  assert.equal(titles.find(t => t.titleId === 'PPSA03311').versionFileUri, null);
-  assert.deepEqual(titles.find(t => t.titleId === 'PPSA00001'), {titleId: 'PPSA00001', platform: 'ps5', name: 'PPSA00001', installedVersion: null, versionFileUri: null});
-  assert.deepEqual(titles.find(t => t.titleId === 'CUSA90002'), {titleId: 'CUSA90002', platform: 'ps4', name: 'Lanternfall: The Echoes of Fern Hollow', installedVersion: '01.01', versionFileUri: null});
+  assert.deepEqual(kcd, {titleId: 'PPSA21704', platform: 'ps5', name: 'Kingdom Come: Deliverance II', installedVersion: '01.052.000'});
+  assert.deepEqual(titles.find(t => t.titleId === 'PPSA00001'), {titleId: 'PPSA00001', platform: 'ps5', name: 'PPSA00001', installedVersion: null});
+  assert.deepEqual(titles.find(t => t.titleId === 'CUSA90002'), {titleId: 'CUSA90002', platform: 'ps4', name: 'Lanternfall: The Echoes of Fern Hollow', installedVersion: '01.01'});
   assert.equal(errors.length, 1); // the unparseable param.json
   assert.match(errors[0], /PPSA00001/);
 });
@@ -107,7 +106,7 @@ test('scan lists installed PS5 and PS4 titles sorted by title ID', () => {
 test('ps4AppDb false leaves PS4 titles without version or name and never reads app.db', () => {
   const fs = createFakeFs(tree());
   const {titles, errors} = scanInstalled(fs, {ownTitleId: 'PPSA99562', ps4AppDb: false});
-  assert.deepEqual(titles.find(t => t.titleId === 'CUSA90002'), {titleId: 'CUSA90002', platform: 'ps4', name: 'CUSA90002', installedVersion: null, versionFileUri: null});
+  assert.deepEqual(titles.find(t => t.titleId === 'CUSA90002'), {titleId: 'CUSA90002', platform: 'ps4', name: 'CUSA90002', installedVersion: null});
   assert.equal(errors.length, 1); // still only the unparseable param.json
   assert.equal(fs.calls.some(c => c.path === APP_DB), false);
 });
@@ -130,7 +129,7 @@ test('app.db is read once for all PS4 titles', () => {
   files[APP_DB] += 'CUSA90001APP_VER01.00\u0000CUSA90001TITLEDreamtide\ufffd';
   const fs = createFakeFs(files);
   const {titles} = scanInstalled(fs, {ownTitleId: 'PPSA99562'});
-  assert.deepEqual(titles.find(t => t.titleId === 'CUSA90001'), {titleId: 'CUSA90001', platform: 'ps4', name: 'Dreamtide', installedVersion: '01.00', versionFileUri: null});
+  assert.deepEqual(titles.find(t => t.titleId === 'CUSA90001'), {titleId: 'CUSA90001', platform: 'ps4', name: 'Dreamtide', installedVersion: '01.00'});
   assert.equal(titles.find(t => t.titleId === 'CUSA90002').installedVersion, '01.01');
   assert.equal(fs.calls.filter(c => c.path === APP_DB).length, 1);
 });
@@ -149,8 +148,8 @@ test('PS4 title with neither a readable param.sfo nor a readable app.db adds one
   delete files[APP_DB];
   const {titles, errors} = scanInstalled(createFakeFs(files), {ownTitleId: 'PPSA99562'});
   assert.deepEqual(titles.filter(t => t.platform === 'ps4'), [
-    {titleId: 'CUSA90001', platform: 'ps4', name: 'CUSA90001', installedVersion: null, versionFileUri: null},
-    {titleId: 'CUSA90002', platform: 'ps4', name: 'CUSA90002', installedVersion: null, versionFileUri: null},
+    {titleId: 'CUSA90001', platform: 'ps4', name: 'CUSA90001', installedVersion: null},
+    {titleId: 'CUSA90002', platform: 'ps4', name: 'CUSA90002', installedVersion: null},
   ]);
   assert.deepEqual(errors.filter(e => e.startsWith('CUSA')), [
     `CUSA90001: fs.readFile ${sfoPath('CUSA90001')}: No such file or directory; fs.readFile ${APP_DB}: No such file or directory`,
@@ -163,7 +162,7 @@ test('PS4 title missing from app.db keeps its title ID as name', () => {
   const files = tree();
   files[APP_DB] = 'nothing useful';
   const {titles, errors} = scanInstalled(createFakeFs(files), {ownTitleId: 'PPSA99562'});
-  assert.deepEqual(titles.find(t => t.titleId === 'CUSA90002'), {titleId: 'CUSA90002', platform: 'ps4', name: 'CUSA90002', installedVersion: null, versionFileUri: null});
+  assert.deepEqual(titles.find(t => t.titleId === 'CUSA90002'), {titleId: 'CUSA90002', platform: 'ps4', name: 'CUSA90002', installedVersion: null});
   assert.equal(errors.length, 1);
 });
 
@@ -186,7 +185,7 @@ test('title ID pattern is exact', () => {
 test('PS5 title without param.json keeps its title ID and adds an error', () => {
   const fs = createFakeFs({'/user/app/PPSA10000/x': ''});
   const {titles, errors} = scanInstalled(fs, {ownTitleId: 'PPSA99562'});
-  assert.deepEqual(titles, [{titleId: 'PPSA10000', platform: 'ps5', name: 'PPSA10000', installedVersion: null, versionFileUri: null}]);
+  assert.deepEqual(titles, [{titleId: 'PPSA10000', platform: 'ps5', name: 'PPSA10000', installedVersion: null}]);
   assert.equal(errors.length, 1);
 });
 
@@ -202,15 +201,6 @@ test('PS5 name: default language, then en-US, then title ID', () => {
   assert.equal(name('text'), 'PPSA10000');
 });
 
-test('versionFileUri loses whitespace and control characters, empty becomes null', () => {
-  const uri = versionFileUri => scanOne(ps5Param({versionFileUri})).titles[0].versionFileUri;
-  assert.equal(uri('  https://example.invalid/a.xml\u0000\u0000\r\n\t '), 'https://example.invalid/a.xml');
-  assert.equal(uri('\u0000\u007f \u00a0'), null);
-  assert.equal(uri(''), null);
-  assert.equal(uri(undefined), null);
-  assert.equal(uri(12), null);
-});
-
 test('PS5 version: missing or non-string contentVersion is null', () => {
   const version = contentVersion => scanOne(ps5Param({contentVersion})).titles[0].installedVersion;
   assert.equal(version('01.052.000'), '01.052.000');
@@ -222,7 +212,7 @@ test('PS5 version: missing or non-string contentVersion is null', () => {
 test('param.json that is valid JSON but not an object counts as unreadable', () => {
   for (const param of ['null', '"text"', '42']) {
     const {titles, errors} = scanOne(param);
-    assert.deepEqual(titles, [{titleId: 'PPSA10000', platform: 'ps5', name: 'PPSA10000', installedVersion: null, versionFileUri: null}]);
+    assert.deepEqual(titles, [{titleId: 'PPSA10000', platform: 'ps5', name: 'PPSA10000', installedVersion: null}]);
     assert.equal(errors.length, 1);
   }
 });
@@ -242,7 +232,7 @@ test('PS4 version and name come from param.sfo, and app.db is then not read', ()
     [APP_DB]: 'CUSA07399APP_VER09.99\u0000CUSA07399TITLEWrong Name\u0000',
   });
   const {titles, errors, debug} = scanInstalled(fs, {ownTitleId: 'PPSA99562'});
-  assert.deepEqual(titles[0], {titleId: 'CUSA07399', platform: 'ps4', name: 'Crash Bandicoot N. Sane Trilogy', installedVersion: '01.00', versionFileUri: null});
+  assert.deepEqual(titles[0], {titleId: 'CUSA07399', platform: 'ps4', name: 'Crash Bandicoot N. Sane Trilogy', installedVersion: '01.00'});
   assert.equal(titles[1].installedVersion, '01.052.000');
   assert.deepEqual(errors, []);
   assert.deepEqual(debug, {ps4: [{titleId: 'CUSA07399', method: 'sfo-parse', sfoLength: 1140, tokens: ['01.00', '01.00'], strings: CRASH_STRINGS}]});
@@ -256,7 +246,7 @@ test('param.sfo read through shifted text is reported as sfo-scan', () => {
     [sfoPath('CUSA07399')]: ps4Sfo('CUSA07399', '01.07', 'Crash Bandicoot N. Sane Trilogy', 3),
   });
   const {titles, errors, debug} = scanInstalled(fs, {ownTitleId: 'PPSA99562'});
-  assert.deepEqual(titles, [{titleId: 'CUSA07399', platform: 'ps4', name: 'Crash Bandicoot N. Sane Trilogy', installedVersion: '01.07', versionFileUri: null}]);
+  assert.deepEqual(titles, [{titleId: 'CUSA07399', platform: 'ps4', name: 'Crash Bandicoot N. Sane Trilogy', installedVersion: '01.07'}]);
   assert.deepEqual(errors, []);
   assert.equal(debug.ps4[0].method, 'sfo-scan');
   assert.deepEqual(debug.ps4[0].tokens, ['01.07', '01.00']);
@@ -265,7 +255,7 @@ test('param.sfo read through shifted text is reported as sfo-scan', () => {
 test('param.sfo works with ps4AppDb false', () => {
   const fs = createFakeFs({'/user/app/CUSA07399/x': '', [sfoPath('CUSA07399')]: ps4Sfo('CUSA07399', '01.02', 'Crash')});
   const {titles, errors} = scanInstalled(fs, {ownTitleId: 'PPSA99562', ps4AppDb: false});
-  assert.deepEqual(titles, [{titleId: 'CUSA07399', platform: 'ps4', name: 'Crash', installedVersion: '01.02', versionFileUri: null}]);
+  assert.deepEqual(titles, [{titleId: 'CUSA07399', platform: 'ps4', name: 'Crash', installedVersion: '01.02'}]);
   assert.deepEqual(errors, []);
 });
 
@@ -376,7 +366,7 @@ test('a game on a drive without a readable file of its own: one error that names
   const files = drives();
   delete files['/user/appmeta/external/PPSA10003/param.json'];
   const {titles, errors} = scanInstalled(createFakeFs(files), {});
-  assert.deepEqual(titles.find(title => title.titleId === 'PPSA10003'), {titleId: 'PPSA10003', platform: 'ps5', name: 'PPSA10003', installedVersion: null, versionFileUri: null});
+  assert.deepEqual(titles.find(title => title.titleId === 'PPSA10003'), {titleId: 'PPSA10003', platform: 'ps5', name: 'PPSA10003', installedVersion: null});
   assert.deepEqual(errors, ['fs.readFile /user/appmeta/external/PPSA10003/param.json: No such file or directory; fs.readFile /user/appmeta/PPSA10003/param.json: No such file or directory']);
 });
 

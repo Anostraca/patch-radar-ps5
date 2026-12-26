@@ -1283,8 +1283,8 @@ test('sourceRows: a notes source carries the "unofficial" tag', () => {
 
 test('buildDebug: counts, source health, PS4 titles; no links and no PS5 names', () => {
   const titles = [
-    {titleId: 'PPSA00001', platform: 'ps5', name: 'Secret Name', installedVersion: '01.000.000', versionFileUri: 'https://example.invalid/v.xml'},
-    {titleId: 'CUSA00001', platform: 'ps4', name: 'Old Game', installedVersion: '01.01', versionFileUri: null},
+    {titleId: 'PPSA00001', platform: 'ps5', name: 'Secret Name', installedVersion: '01.000.000'},
+    {titleId: 'CUSA00001', platform: 'ps4', name: 'Old Game', installedVersion: '01.01'},
   ];
   const debug = buildDebug({
     stage: 'ready',
@@ -1476,7 +1476,7 @@ test('createGameCache copes with odd input', () => {
 });
 
 // What the scan of the installed games gives per title.
-const installed = (titleId, over) => ({titleId, platform: 'ps5', name: `Game ${titleId}`, installedVersion: '01.000.000', versionFileUri: null, ...over});
+const installed = (titleId, over) => ({titleId, platform: 'ps5', name: `Game ${titleId}`, installedVersion: '01.000.000', ...over});
 const LIBRARY = [installed('PPSA00001'), installed('PPSA00002'), installed('PPSA00003'), installed('CUSA00004', {platform: 'ps4', installedVersion: '01.02'})];
 // The same library read again: new objects with the same content.
 const rescan = (change = titles => titles) => change(LIBRARY.map(title => ({...title})));
@@ -1506,7 +1506,7 @@ test('mergeScan: a new version, a new name, a game installed, a game removed', (
   assert.notEqual(merged.titles, LIBRARY);
   assert.equal(LIBRARY.length, 4, 'the list it was given is left alone');
   // Every field of a title counts.
-  for (const field of ['platform', 'name', 'installedVersion', 'versionFileUri']) {
+  for (const field of ['platform', 'name', 'installedVersion']) {
     assert.deepEqual(mergeScan(LIBRARY, rescan(titles => [{...titles[0], [field]: 'x'}, ...titles.slice(1)])).changed, ['PPSA00001'], field);
   }
 });

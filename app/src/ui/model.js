@@ -254,7 +254,7 @@ export function toggleSource(sources, id) {
   ));
 }
 
-const TITLE_FIELDS = ['titleId', 'platform', 'name', 'installedVersion', 'versionFileUri'];
+const TITLE_FIELDS = ['titleId', 'platform', 'name', 'installedVersion'];
 const sameTitle = (a, b) => TITLE_FIELDS.every(field => a[field] === b[field]);
 const untouched = titles => ({titles, added: [], removed: [], changed: [], kept: false});
 

@@ -20,8 +20,8 @@ const NAME = 'Rally Legends 2';
 const NOTE_KEYS = ['version', 'date', 'text'];
 const PS5_OFFICIAL = ['01.042.000', '01.041.000', '01.040.000', '01.000.000'];
 const PS4_OFFICIAL = ['01.11', '01.10', '01.00'];
-const ps5Title = {titleId: 'PPSA00001', platform: 'ps5', name: NAME, installedVersion: '01.040.000', versionFileUri: null};
-const ps4Title = {titleId: 'CUSA00001', platform: 'ps4', name: NAME, installedVersion: '01.10', versionFileUri: null};
+const ps5Title = {titleId: 'PPSA00001', platform: 'ps5', name: NAME, installedVersion: '01.040.000'};
+const ps4Title = {titleId: 'CUSA00001', platform: 'ps4', name: NAME, installedVersion: '01.10'};
 const source = defaultSources().find(entry => entry.type === 'mp1st-notes');
 
 function fakeHttp(reply) {
@@ -234,8 +234,8 @@ function run({mp1stOn = true} = {}) {
   const titles = [
     ps5Title,
     ps4Title,
-    {titleId: 'CUSA00002', platform: 'ps4', name: 'Rally Legends', installedVersion: '01.02', versionFileUri: null},
-    {titleId: 'PPSA00002', platform: 'ps5', name: 'Harbor Tycoon', installedVersion: '01.042.000', versionFileUri: null}, // up to date
+    {titleId: 'CUSA00002', platform: 'ps4', name: 'Rally Legends', installedVersion: '01.02'},
+    {titleId: 'PPSA00002', platform: 'ps5', name: 'Harbor Tycoon', installedVersion: '01.042.000'}, // up to date
   ];
   const wanted = ['official-prospero', 'official-orbis', 'notes-updatecrazy', 'notes-mp1st'];
   const sources = defaultSources().filter(entry => wanted.includes(entry.id)).map(entry => (entry.id === 'notes-mp1st' ? {...entry, enabled: mp1stOn} : entry));

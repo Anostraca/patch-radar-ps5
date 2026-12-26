@@ -35,7 +35,7 @@ function post(html, title) {
   return {title: {rendered: title === undefined ? 'Some game' : title}, content: {rendered: html}};
 }
 
-const title = {titleId: 'PPSA21704', platform: 'ps5', name: 'KCD 2', installedVersion: '01.041', versionFileUri: null};
+const title = {titleId: 'PPSA21704', platform: 'ps5', name: 'KCD 2', installedVersion: '01.041'};
 const odSource = {id: 'od', type: 'overdrive-release', enabled: true, url: 'https://repo.example.invalid/releases/{titleId}.json', intervalMinutes: 720};
 const wpSource = {id: 'wp', type: 'wordpress-search', enabled: true, url: 'https://blog.example.invalid/wp-json/wp/v2/posts?search={titleId}&per_page=5', intervalMinutes: 720};
 
@@ -76,6 +76,18 @@ test('parseOverdriveReleases rejects wrong shapes', () => {
   for (const bad of [null, undefined, 5, '<html>', {}, {releases: []}]) {
     assert.throws(() => parseOverdriveReleases(bad), SourceFormatError, JSON.stringify(bad));
   }
+});
+
+test('parseOverdriveReleases: an entry with the extra fields of the padrino list gives the same fixed fields, no link', () => {
+  const r = parseOverdriveReleases([
+    {id: 'a1', format: 'binary', filename: 'x.bin', url: 'https://host.example/a', requiresBrowser: true, version: '', category: 'game', provider: 'Host', source: 'feed', flow: 'browser',
+      label: 'USA Game v1.05 exFAT https://host.example/b', record: 'r', sizeBytes: null, browserUrl: 'https://host.example/c', platform: 'ps5', volume: 1, swap: true, titleId: 'PPSA00001'},
+    {id: 'a2', format: 'pkg', url: 'https://host.example/d', version: '01.31', category: 'game', label: 'EUR', health: {status: 404}, unavailableReason: 'gone, see https://host.example/e'},
+  ]);
+  assert.deepEqual(r, [
+    {version: 'v1.05', format: 'exFAT', region: 'USA', note: null},
+    {version: '01.31', format: 'PKG', region: 'EUR', note: null},
+  ]);
 });
 
 test('parseOverdriveReleases: empty list is an empty result', () => {

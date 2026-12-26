@@ -17,7 +17,6 @@ const DRIVES = [
 ];
 const INTERNAL_META = [''];
 const TITLE_ID_RE = /^(PPSA|CUSA)\d{5}$/;
-const WHITESPACE_AND_CONTROL_RE = /[\s\u0000-\u001f\u007f-\u009f]/g;
 
 const messageOf = error => String((error && error.message) || error);
 
@@ -84,15 +83,13 @@ function ps5Title(fs, titleId, meta, errors) {
     param = readFirst(meta, place => readParamJson(fs, `${APPMETA_DIR}/${place}${titleId}/param.json`));
   } catch (error) {
     errors.push(messageOf(error));
-    return {titleId, platform: 'ps5', name: titleId, installedVersion: null, versionFileUri: null};
+    return {titleId, platform: 'ps5', name: titleId, installedVersion: null};
   }
-  const uri = typeof param.versionFileUri === 'string' ? param.versionFileUri.replace(WHITESPACE_AND_CONTROL_RE, '') : '';
   return {
     titleId,
     platform: 'ps5',
     name: ps5Name(param, titleId),
     installedVersion: textOrNull(param.contentVersion),
-    versionFileUri: uri || null,
   };
 }
 
@@ -129,7 +126,6 @@ function ps4Title(titleId, sfo, appDb, errors, debug) {
     platform: 'ps4',
     name: fromSfo.name || fromDb.name || titleId,
     installedVersion: version,
-    versionFileUri: null,
   };
 }
 

@@ -67,7 +67,7 @@ function post(fields = {}) {
 }
 
 const source = defaultSources().find(entry => entry.type === 'updatecrazy-notes');
-const ps5Title = {titleId: 'PPSA21704', platform: 'ps5', name: KCD2, installedVersion: '01.052.000', versionFileUri: null};
+const ps5Title = {titleId: 'PPSA21704', platform: 'ps5', name: KCD2, installedVersion: '01.052.000'};
 
 test('module exports exactly the agreed names', () => {
   assert.deepEqual(Object.keys(module).sort(), ['parseUpdatecrazyPosts', 'plainWords', 'searchName', 'updatecrazy']);

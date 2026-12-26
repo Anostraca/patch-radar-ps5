@@ -7,10 +7,8 @@ import {SourceFormatError} from '../app/src/core/formats.js';
 import {HttpError} from '../app/src/core/http.js';
 import * as prosperoModule from '../app/src/core/sources/prospero.js';
 import * as orbisModule from '../app/src/core/sources/orbis.js';
-import * as sonyModule from '../app/src/core/sources/sony.js';
 import {parseProsperoKey, parseProsperoPatches, prospero} from '../app/src/core/sources/prospero.js';
 import {parseOrbisPatches, orbis} from '../app/src/core/sources/orbis.js';
-import {parseSonyVersionXml, sony} from '../app/src/core/sources/sony.js';
 
 // Real answers of the two patch-history sites, trimmed. The page key is replaced by "<key>".
 const fixture = name => readFileSync(new URL('./fixtures/' + name, import.meta.url), 'utf8');
@@ -81,10 +79,8 @@ const ojPatches = [
 
 const prosperoSource = {id: 'pp', type: 'prospero-history', enabled: true, url: 'https://patches.example.invalid', intervalMinutes: 720};
 const orbisSource = {id: 'op', type: 'orbis-history', enabled: true, url: 'https://oldpatches.example.invalid', intervalMinutes: 720};
-const sonySource = {id: 'sony', type: 'sony-version-xml', enabled: true, url: '', intervalMinutes: 720};
-const ps5Title = {titleId: 'PPSA21704', platform: 'ps5', name: 'Game', installedVersion: '01.052.000',
-  versionFileUri: 'https://version.example.invalid/PPSA21704-version.xml'};
-const ps4Title = {titleId: 'CUSA00001', platform: 'ps4', name: 'Old Game', installedVersion: '01.05', versionFileUri: null};
+const ps5Title = {titleId: 'PPSA21704', platform: 'ps5', name: 'Game', installedVersion: '01.052.000'};
+const ps4Title = {titleId: 'CUSA00001', platform: 'ps4', name: 'Old Game', installedVersion: '01.05'};
 
 const POST_HEADERS = {'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8', Accept: 'application/json'};
 
@@ -100,7 +96,6 @@ test('modules export exactly the agreed names', () => {
   // fetchPatchHistory and parsePatchList are the helper the two patch-history adapters share.
   assert.deepEqual(Object.keys(prosperoModule).sort(), ['fetchPatchHistory', 'parsePatchList', 'parseProsperoKey', 'parseProsperoPatches', 'prospero']);
   assert.deepEqual(Object.keys(orbisModule).sort(), ['orbis', 'parseOrbisPatches']);
-  assert.deepEqual(Object.keys(sonyModule).sort(), ['parseSonyVersionXml', 'sony']);
 });
 
 test('adapter descriptors: prospero is for PS5 titles only, orbis for PS4 titles only', () => {
@@ -120,13 +115,6 @@ test('adapter descriptors: prospero is for PS5 titles only, orbis for PS4 titles
     assert.equal(prospero.appliesTo({...ps5Title, platform}), false, String(platform));
     assert.equal(orbis.appliesTo({...ps4Title, platform}), false, String(platform));
   }
-  assert.equal(sony.type, 'sony-version-xml');
-  assert.equal(sony.mode, 'title');
-  assert.equal(sony.kind, 'official');
-  assert.equal(typeof sony.fetchTitle, 'function');
-  assert.equal(sony.appliesTo(ps5Title), true);
-  assert.equal(sony.appliesTo(ps4Title), false);
-  assert.equal(sony.appliesTo({...ps5Title, versionFileUri: undefined}), false);
 });
 
 test('parseProsperoKey: both page forms, 16 to 256 characters of letters, digits, "_" and "-"', () => {
@@ -289,42 +277,6 @@ test('parseOrbisPatches rejects wrong shapes', () => {
     {success: false, patches: []}, {patches: []}, {success: true, patches: [{foo: 1}, {content_ver: '01.000.000'}]}]) {
     assert.throws(() => parseOrbisPatches(bad), SourceFormatError);
   }
-});
-
-test('parseSonyVersionXml', () => {
-  assert.deepEqual(parseSonyVersionXml('<x><package content_ver="01.056.000" system_ver="0x13400002" manifest_url="https://m"/></x>'),
-    [patch('01.056.000', '13.40', true)]);
-  assert.throws(() => parseSonyVersionXml('<html>'), SourceFormatError);
-});
-
-test('parseSonyVersionXml ignores URL attributes and survives odd input', () => {
-  const xml = '<?xml version="1.0"?>\n<titlepatch titleid="PPSA21704"><tag name="t" mandatory="true">\n' +
-    "<package manifest_url='https://m.example.invalid/a.json' size=\"1\"\n  content_ver='01.056.000' system_ver=\"0x09600004\" delta_url=\"https://d.example.invalid\">" +
-    '<paramsfo><title>Game</title></paramsfo></package></tag></titlepatch>';
-  const r = parseSonyVersionXml(xml);
-  assert.deepEqual(r, [patch('01.056.000', '09.60', true)]);
-  assert.deepEqual(Object.keys(r[0]), PATCH_KEYS);
-  assert.equal(JSON.stringify(r).includes('http'), false);
-
-  // system_ver missing, not hex, short, or with non-decimal digit pairs: firmware unknown.
-  for (const sv of ['', ' system_ver="318767106"', ' system_ver="0x1340"', ' system_ver="0x0A500000"', ' system_ver="0x134000021"']) {
-    assert.deepEqual(parseSonyVersionXml('<package content_ver="01.000.000"' + sv + '/>'), [patch('01.000.000', null, true)]);
-  }
-  assert.deepEqual(parseSonyVersionXml('<package content_ver=" 01.000.000 " system_ver=" 0x13400002 "/>'), [patch('01.000.000', '13.40', true)]);
-  // An attribute whose name merely ends in content_ver is not the version.
-  assert.throws(() => parseSonyVersionXml('<package xcontent_ver="01.000.000"/>'), SourceFormatError);
-  assert.throws(() => parseSonyVersionXml('<packages content_ver="01.000.000"/>'), SourceFormatError);
-  assert.throws(() => parseSonyVersionXml('<package content_ver="https://x.example.invalid"/>'), SourceFormatError);
-  assert.throws(() => parseSonyVersionXml('<package content_ver="1fichier.com/?abc"/>'), SourceFormatError);
-  for (const bad of [null, undefined, 5, {}, [], '', '{"a":1}', '<x><package/></x>']) {
-    assert.throws(() => parseSonyVersionXml(bad), SourceFormatError);
-  }
-});
-
-test('parseSonyVersionXml marks only the highest of several packages as latest', () => {
-  const r = parseSonyVersionXml('<x><package content_ver="01.052.000" system_ver="0x12200005"/>' +
-    '<package content_ver="01.056.000" system_ver="0x13400002"/></x>');
-  assert.deepEqual(r, [patch('01.052.000', '12.20', false), patch('01.056.000', '13.40', true)]);
 });
 
 for (const f of flows) {
@@ -523,40 +475,6 @@ test('orbis fetchTitle: notes that echo the page key are dropped, the patch stay
     patch('01.01', null, false, {notes: 'Bug fixes.', notesChars: 10})]});
 });
 
-test('sony fetchTitle requests the version file of the title', async () => {
-  const xml = '<x><package content_ver="01.056.000" system_ver="0x13400002" manifest_url="https://m.example.invalid/x"/></x>';
-  const http = fakeHttp([reply(200, xml)]);
-  const r = await sony.fetchTitle(sonySource, http, ps5Title);
-  assert.deepEqual(r, {patches: [patch('01.056.000', '13.40', true)]});
-  assert.equal(http.calls.length, 1);
-  assert.equal(http.calls[0].method, 'GET');
-  assert.equal(http.calls[0].url, ps5Title.versionFileUri);
-  assert.equal(http.calls[0].opts.maxBytes, 1048576);
-  assert.equal(JSON.stringify(r).includes('http'), false);
-});
-
-test('sony fetchTitle: 404 means no patches; other answers fail the source', async () => {
-  assert.deepEqual(await sony.fetchTitle(sonySource, fakeHttp([reply(404, '<Error/>')]), ps5Title), {patches: []});
-
-  let e = await rejection(sony.fetchTitle(sonySource, fakeHttp([reply(403, '<Error/>')]), ps5Title));
-  assert.ok(e instanceof SourceFormatError);
-  assert.equal(e.message, 'status 403');
-
-  e = await rejection(sony.fetchTitle(sonySource, fakeHttp([reply(200, '<html>https://secret.example.invalid</html>')]), ps5Title));
-  assert.ok(e instanceof SourceFormatError);
-  assert.equal(e.message.includes('http'), false);
-  assert.equal(e.message.includes('<'), false);
-
-  const transport = new HttpError('dead-host', 'skipped version.example.invalid: it failed earlier in this run');
-  assert.equal(await rejection(sony.fetchTitle(sonySource, fakeHttp([transport]), ps5Title)), transport);
-});
-
-test('sony fetchTitle: a title without a version file is not requested', async () => {
-  const http = fakeHttp([]);
-  assert.deepEqual(await sony.fetchTitle(sonySource, http, ps4Title), {patches: []});
-  assert.equal(http.calls.length, 0);
-});
-
 test('index: the ten adapters keyed by type with the right mode and kind', async () => {
   const {adapters} = await import('../app/src/core/sources/index.js');
   const expected = {
@@ -566,7 +484,6 @@ test('index: the ten adapters keyed by type with the right mode and kind', async
     'wordpress-search': ['title', 'store'],
     'prospero-history': ['title', 'official'],
     'orbis-history': ['title', 'official'],
-    'sony-version-xml': ['title', 'official'],
     'updatecrazy-notes': ['title', 'notes'],
     'mp1st-notes': ['title', 'notes'],
     'listing-crawl': ['title', 'store'],
@@ -586,7 +503,6 @@ test('index: the ten adapters keyed by type with the right mode and kind', async
   }
   assert.equal(adapters['prospero-history'], prospero);
   assert.equal(adapters['orbis-history'], orbis);
-  assert.equal(adapters['sony-version-xml'], sony);
 });
 
 test('index and store agree: every known source type has an adapter and every default source too', async () => {

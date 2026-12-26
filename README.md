@@ -58,7 +58,8 @@ See [DISCLAIMER.md](DISCLAIMER.md) for the full position.
   homebrew titles from `/data/homebrew`. Patch Radar provides no jailbreak, exploit or other
   circumvention tool.
 - A network connection on the console.
-- Tested on a PS5 Pro with firmware 13.60.
+- Tested on a PS5 Pro with firmware 13.60. Firmware 14.x does not work in this version; support for
+  14.00 to 14.42 is in the beta on the releases page, not yet tested on a console.
 
 ## Install
 
@@ -101,13 +102,13 @@ ShadowMountPlus copies the tile art only when it first registers a title. To uni
 |---|---|---|---|
 | `official-prospero` | official versions, from a third-party patch-history site (PS5) | per title ID: every official version with date, size and required firmware | on |
 | `official-orbis` | official versions, from a third-party patch-history site (PS4) | per title ID: the same, plus a short change-log preview | on |
-| `official-sony` | official version file named in the game's own metadata | newest version and required firmware | off |
 | `blackbox` | community version list (one public JSON file) | version, format, region | on |
 | `overdrive` | community version list (one public JSON file per title ID) | version, format, region, short note | on |
+| `padrino` | community version list (one public JSON file per title ID, the same layout) | version, format, region, short note | on |
 | `dlpsgame` | community version list (a site's public search API, by title ID) | version, format, region, short note | on |
-| `superpsx` | community version list (walks the site's public PS5 and PS4 listing pages) | version, region, size; the path of the game's listing page | off |
+| `superpsx` | community version list (walks the site's public PS5 and PS4 listing pages) | version, region, size; the path of the game's listing page | on |
 | `notes-updatecrazy` | unofficial patch notes (news site search, by game name; PS5) | version, date, short text preview | on |
-| `notes-mp1st` | unofficial patch notes (a news site's "Title Updates and Patches" posts, searched by game name; PS5 and PS4) | version, date, short text preview | off |
+| `notes-mp1st` | unofficial patch notes (a news site's "Title Updates and Patches" posts, searched by game name; PS5 and PS4) | version, date, short text preview | on |
 
 There is also a generic `fpkgi-json` adapter for a common list format; it has no default source.
 Patch Radar is not affiliated with or endorsed by any of these sources.
@@ -165,8 +166,8 @@ version adds is appended to an existing file once, in its default state.
   the sources (Square: only that game), so games installed, updated or removed while the app is
   open are picked up. A background refresh does so only when something is due.
 - Sources are checked side by side: up to eight requests at once, with a limit per host (the
-  host of the `overdrive` list up to six, the two patch-history sites three, every other site
-  two), each given up after 15 to 30 s depending on the source. A host that asks to slow down gets one
+  host of the `overdrive` and `padrino` lists up to six together, the two patch-history sites
+  three, every other site two), each given up after 15 to 30 s depending on the source. A host that asks to slow down gets one
   request at a time. A source whose host does not answer, or that keeps failing, is given up
   until its interval has passed; its older results stay and are marked stale.
 - The notes sources are asked last, and only for games that already show a newer official

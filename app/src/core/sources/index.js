@@ -8,7 +8,6 @@ import {overdrive} from './overdrive.js';
 import {wordpress} from './wordpress.js';
 import {prospero} from './prospero.js';
 import {orbis} from './orbis.js';
-import {sony} from './sony.js';
 import {updatecrazy} from './updatecrazy.js';
 import {superpsx} from './superpsx.js';
 import {mp1st} from './mp1st.js';
@@ -20,7 +19,6 @@ export const adapters = {
   [wordpress.type]: wordpress,
   [prospero.type]: prospero,
   [orbis.type]: orbis,
-  [sony.type]: sony,
   [updatecrazy.type]: updatecrazy,
   [superpsx.type]: superpsx,
   [mp1st.type]: mp1st,
