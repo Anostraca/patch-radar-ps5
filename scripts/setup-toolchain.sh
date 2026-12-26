@@ -116,7 +116,7 @@ fi
 # anything else rebuilds in a fresh directory. scripts/build.sh reads H2_RECIPE, NGHTTP2_SHA256 and
 # CURL_SHA256 from this file. Bump H2_RECIPE whenever the configure or CMake options below change.
 H2=$T/http2
-H2_RECIPE=1
+H2_RECIPE=2
 NGHTTP2_VERSION=1.71.0
 NGHTTP2_URL=https://github.com/nghttp2/nghttp2/releases/download/v$NGHTTP2_VERSION/nghttp2-$NGHTTP2_VERSION.tar.xz
 NGHTTP2_SHA256=c0f55121d88650e4b9227aec28cebaf664d2417ca60fe70be0f8d38829f52116
@@ -185,6 +185,8 @@ if ! h2_built; then
     unset DESTDIR CFLAGS CXXFLAGS CPPFLAGS LDFLAGS LIBS CPATH C_INCLUDE_PATH CPLUS_INCLUDE_PATH \
       OBJC_INCLUDE_PATH LIBRARY_PATH
     export LLVM_CONFIG=$LLVM_BIN/llvm-config
+    # nghttp2's assert() texts name its source files: without this they carry this Mac's home folder.
+    export CCC_OVERRIDE_OPTIONS="# +-ffile-prefix-map=$(cd "$B" && pwd -P)=http2 +-ffile-prefix-map=$B=http2"
     # libnghttp2 only: no applications, examples, tests, documentation or optional libraries.
     "$PS5_SDK/bin/prospero-cmake" -S "$B/nghttp2-$NGHTTP2_VERSION" -B "$B/nghttp2-build" \
       -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="$B/nghttp2" -DCMAKE_INSTALL_LIBDIR=lib \

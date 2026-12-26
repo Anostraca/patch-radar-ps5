@@ -147,10 +147,27 @@ if [ -z "$JS_WIDTH" ] || [ "$JS_WIDTH" != "$REQUEST_POOL_SIZE" ]; then
   exit 1
 fi
 
+# The C libraries' assert() texts name their source files: without this the title would carry this
+# Mac's home folder. An option for every clang run (the compiler driver reads this variable).
+T_REAL=$(cd "$T" && pwd -P)
+export CCC_OVERRIDE_OPTIONS="# +-ffile-prefix-map=$T_REAL=toolchain +-ffile-prefix-map=$T=toolchain"
+# The bundle names every module by its path as seen from the framework's folder, and those names are
+# in eboot.bin: built from a copy next to the framework, they do not say where this project lies.
+APP_COPY=$T_REAL/project/app
+rm -rf "$APP_COPY"
+mkdir -p "$T_REAL/project"
+cp -R "$ROOT/app" "$APP_COPY"
 cd "$R"
-PATH="$R/.venv/bin:$PATH" python3 tools/cli.py build --app-dir "$ROOT/app"
+PATH="$R/.venv/bin:$PATH" python3 tools/cli.py build --app-dir "$APP_COPY"
 
 [ -f "$R/dist/$TITLE_ID/eboot.bin" ] || { echo "build: $R/dist/$TITLE_ID/eboot.bin is missing" >&2; exit 1; }
+# Absolute paths, and this project's folder as a path relative to the framework's.
+ROOT_REAL=$(cd "$ROOT" && pwd -P)
+ROOT_REL=${ROOT_REAL#"$(cd "$HOME" && pwd -P)"/}
+if LC_ALL=C grep -rqaF -e "$HOME/" -e "$T_REAL/" -e "$ROOT_REAL/" -e "../${ROOT_REL#/}/" "$R/dist/$TITLE_ID"; then
+  echo "build: a file in $R/dist/$TITLE_ID names a folder of this Mac; do not publish it" >&2
+  exit 1
+fi
 # Retail titles ship the tile as icon0.dds too (system UI such as the control center's bar is expected to read it); the framework's check (PASS line above)
 # covers icon0.png and the backgrounds only. Same layout as a retail title: 512x512 BC7_UNORM, DX10
 # header, one mip level.
