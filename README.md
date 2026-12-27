@@ -4,6 +4,8 @@ Know when newer versions of your installed games exist.
 
 [![Get it on RecompStore](https://recompstore.com/assets/press/badge-dark.svg)](https://recompstore.com/game/PPSA99562)
 
+[![Support me on Ko-fi](https://ko-fi.com/img/githubbutton_sm.svg)](https://ko-fi.com/anostraca87533)
+
 Patch Radar is a homebrew app for a PS5 that already runs homebrew. It reads which games are
 installed and at which version, asks a set of sources for version metadata, and shows per game
 whether a newer version exists and which sources name it. It is a version checker: it never
