@@ -3,6 +3,7 @@
 Know when newer versions of your installed games exist.
 
 [![Get it on RecompStore](https://recompstore.com/assets/press/badge-dark.svg)](https://recompstore.com/game/PPSA99562)
+<a href="https://prosperostore.net/app/PPSA99562/"><img src="https://prosperostore.net/press/badge-dark.png" alt="Get it on ProsperoStore" height="56"></a>
 
 [![Support me on Ko-fi](https://ko-fi.com/img/githubbutton_sm.svg)](https://ko-fi.com/anostraca87533)
 
