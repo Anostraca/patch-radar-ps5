@@ -31,13 +31,13 @@ firmware_unpatched() {
     || ! grep -qF 'updates-helper: numeric firmware v2' "$FIRMWARE_HEADER_PATCHED" 2>/dev/null
 }
 # The framework source that setup-toolchain.sh patches so that several web requests run at once:
-# REQUEST_POOL_SIZE of them (read from setup-toolchain.sh). A checkout patched for another size, such
-# as the first four-member pool, counts as unpatched and is upgraded by the setup.
+# REQUEST_POOL_SIZE of them (read from setup-toolchain.sh). A checkout patched for another size counts
+# as unpatched and is patched again by the setup.
 POOL_PATCHED=$R/native/shared/network.cpp
 REQUEST_POOL_SIZE=$(sed -n 's/^REQUEST_POOL_SIZE=\([0-9][0-9]*\)$/\1/p' "$HERE/setup-toolchain.sh")
 pool_unpatched() {
-  ! grep -qF 'updates-helper: request pool' "$POOL_PATCHED" 2>/dev/null || [ -z "$REQUEST_POOL_SIZE" ] \
-    || ! grep -qxF "constexpr std::size_t request_pool_size = $REQUEST_POOL_SIZE; // updates-helper: request pool size." "$POOL_PATCHED" 2>/dev/null
+  [ -z "$REQUEST_POOL_SIZE" ] \
+    || ! grep -qxF "constexpr unsigned request_workers = $REQUEST_POOL_SIZE, max_requests = 16; // updates-helper: request pool size." "$POOL_PATCHED" 2>/dev/null
 }
 # The same source, patched once more so the pool says in the log what it did.
 stats_unpatched() { ! grep -qF 'updates-helper: request pool stats' "$POOL_PATCHED" 2>/dev/null; }
@@ -65,8 +65,8 @@ APP_VERSION=$(node -e 'process.stdout.write(String(JSON.parse(require("fs").read
 client_unpatched() {
   ! grep -qF "set(CURLOPT_USERAGENT, \"PatchRadar/$APP_VERSION\"); // updates-helper: client name." "$CLIENT_PATCHED" 2>/dev/null
 }
-# The framework sources that setup-toolchain.sh patches so that the title speaks HTTP/2 (v2: HTTP/1.1
-# where libcurl has no HTTP/2) and links the libcurl.a and libnghttp2.a it builds under $T/http2/out.
+# The framework sources that setup-toolchain.sh patches so that the title speaks HTTP/2 (v3: HTTP/1.1
+# where libcurl has no HTTP/2, no wait for name lookups at exit) and links the libcurl.a and libnghttp2.a it builds under $T/http2/out.
 # Also unpatched: libraries whose stamp does not name the recipe revision and tarball hashes pinned in
 # setup-toolchain.sh (read from there; an empty read counts as unpatched), or that no longer hash to
 # the values the stamp recorded.
@@ -79,7 +79,7 @@ CURL_SHA256=$(pinned CURL_SHA256)
 http2_unpatched() {
   local lib
   grep -qF 'updates-helper: http2' "${HTTP2_PATCHED[0]}" 2>/dev/null || return 0
-  grep -qF 'updates-helper: http2 v2' "${HTTP2_PATCHED[1]}" 2>/dev/null || return 0
+  grep -qF 'updates-helper: http2 v3' "${HTTP2_PATCHED[1]}" 2>/dev/null || return 0
   [ -n "$H2_RECIPE" ] && [ -n "$NGHTTP2_SHA256" ] && [ -n "$CURL_SHA256" ] || return 0
   grep -qx "recipe $H2_RECIPE" "$HTTP2_STAMP" 2>/dev/null || return 0
   grep -qxE "nghttp2 [^ ]+ $NGHTTP2_SHA256" "$HTTP2_STAMP" || return 0
@@ -91,23 +91,23 @@ http2_unpatched() {
   return 1
 }
 
-# The payload SDK's crt1.o that setup-toolchain.sh builds with the firmware 14.x addresses; without it
-# lapy.elf ends at once on 14.x and the title gets no file access. Unpatched: a stamp that does not
-# name the pinned recipe and source revision, or a crt1.o that is not the one the stamp recorded.
-CRT_STAMP=$T/sdk-crt/.complete
-CRT1=$R/.deps/sdk/ps5-payload-sdk/target/lib/crt1.o
-CRT_RECIPE=$(pinned CRT_RECIPE)
-SDK_SRC_REV=$(pinned SDK_SRC_REV)
-crt_unpatched() {
-  [ -n "$CRT_RECIPE" ] && [ -n "$SDK_SRC_REV" ] && [ -f "$CRT1" ] || return 0
-  grep -qx "recipe $CRT_RECIPE" "$CRT_STAMP" 2>/dev/null || return 0
-  grep -qx "source $SDK_SRC_REV" "$CRT_STAMP" || return 0
-  grep -qxF "crt1.o $(shasum -a 256 "$CRT1" | cut -d' ' -f1)" "$CRT_STAMP" || return 0
-  return 1
+# The framework commit pinned in setup-toolchain.sh; a checkout at another one is moved by the setup.
+FRAMEWORK_REV=$(pinned FRAMEWORK_REV)
+framework_outdated() { [ -z "$FRAMEWORK_REV" ] || [ "$(git -C "$R" rev-parse HEAD 2>/dev/null)" != "$FRAMEWORK_REV" ]; }
+
+# The ps5-homebrew-ui and ps5-opengl pins of setup-toolchain.sh, in the framework's lock, build
+# script and the dependency list that the title ships.
+pins_unpatched() {
+  local pin
+  for pin in PLATFORM_REV OPENGL_SHA256 OPENGL_MANIFEST_SHA256; do
+    [ -n "$(pinned $pin)" ] && grep -qF "\"$(pinned $pin)\"" "$R/dependencies.lock.json" 2>/dev/null || return 0
+  done
+  grep -qF "revision \`$(pinned PLATFORM_REV)\`" "$R/docs/DEPENDENCIES.md" 2>/dev/null || return 0
+  ! grep -qF 'updates-helper: dependency pins' "$R/tools/build_ps5.py" 2>/dev/null
 }
 
 # Setup check: a missing checkout or venv, or a checkout without one of the patches, is prepared first.
-if [ ! -d "$R" ] || [ ! -x "$R/.venv/bin/python3" ] || unpatched || firmware_unpatched || pool_unpatched || stats_unpatched || loop_unpatched || utc_unpatched || client_unpatched || http2_unpatched || crt_unpatched; then
+if [ ! -d "$R" ] || [ ! -x "$R/.venv/bin/python3" ] || unpatched || firmware_unpatched || pool_unpatched || stats_unpatched || loop_unpatched || utc_unpatched || client_unpatched || http2_unpatched || framework_outdated || pins_unpatched; then
   "$HERE/setup-toolchain.sh"
 fi
 if unpatched; then
@@ -146,14 +146,18 @@ if client_unpatched; then
   exit 1
 fi
 if http2_unpatched; then
-  echo "build: ${HTTP2_PATCHED[*]} lack the http2 patch (v2), or $T/http2/out does not hold the libcurl.a and" >&2
+  echo "build: ${HTTP2_PATCHED[*]} lack the http2 patch (v3), or $T/http2/out does not hold the libcurl.a and" >&2
   echo "build: libnghttp2.a pinned in setup-toolchain.sh, after setup-toolchain.sh; the title would not speak" >&2
   echo "build: HTTP/2 as pinned, so nothing was built" >&2
   exit 1
 fi
-if crt_unpatched; then
-  echo "build: $CRT1 is not the one setup-toolchain.sh builds with firmware 14.x;" >&2
-  echo "build: the title would have no file access on 14.x, so nothing was built" >&2
+if framework_outdated; then
+  echo "build: $R is not at the framework commit pinned in setup-toolchain.sh (${FRAMEWORK_REV:-?})," >&2
+  echo "build: so nothing was built" >&2
+  exit 1
+fi
+if pins_unpatched; then
+  echo "build: $R does not hold the ps5-homebrew-ui and ps5-opengl pins of setup-toolchain.sh, so nothing was built" >&2
   exit 1
 fi
 # The JS client (app/src/core/http.js, MAX_IN_FLIGHT) and the native request pool must be as wide as

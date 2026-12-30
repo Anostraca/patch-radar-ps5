@@ -15,16 +15,23 @@ esac
 R=$T/ps5-react
 D=$R/.deps
 
-FRAMEWORK_URL=https://github.com/half144/ps5-react.git
-FRAMEWORK_REV=7ebb91f44707f7d5e5728bdc7e5bb0f177021e3b
-PLATFORM_URL=https://github.com/MyLuxy/overdrive-deps.git
-PLATFORM_BRANCH=ps5-homebrew-ui
-PLATFORM_REV=4bd942579dd981b3df9c740438489ca6a614ddc0
-OPENGL_NAME=ps5-opengl-sdk-1.0.0.tar.gz
-OPENGL_URL=https://github.com/MyLuxy/overdrive-deps/releases/download/ps5-opengl-v1.0.0/$OPENGL_NAME
+FRAMEWORK_URL=https://github.com/devhalf2/ps5-react.git
+FRAMEWORK_REV=0aa4a6b70b9e2e9e377c2585e7c93d979d3f55bc
+PLATFORM_URL=https://github.com/BlackBearRevived/ps5-homebrew-ui.git
+PLATFORM_REV=c47ef8ec011123c0e44a86d844a4f0a5f3073d5a
+OPENGL_VERSION=1.0.5
+OPENGL_SHA256=ca11089d998e1c3ec0a3005312152950c29959e9688b372f1f12bc75cad2e665
+OPENGL_MANIFEST_SHA256=d57c3aeabb914bce965211fadb0825ae47d2e69aa9097a0e29a4d9a5ac3d3e8d
+OPENGL_NAME=ps5-opengl-sdk-$OPENGL_VERSION.tar.gz
+OPENGL_URL=https://github.com/BlackBearRevived/ps5-opengl/releases/download/v$OPENGL_VERSION/$OPENGL_NAME
 COMPILER_RT_BASE=https://apt.llvm.org/jammy/pool/main/l/llvm-toolchain-18
 BUILTINS_NAME=libclang_rt.builtins-x86_64.a
 PATCHED_FILES=(native/ps5/filesystem_access.cpp tools/test_filesystem_roots.cpp)
+# Every framework source a patch below changes.
+ALL_PATCHED_FILES=("${PATCHED_FILES[@]}" native/desktop/host_platform.cpp native/ps5/host_platform.cpp
+  native/shared/host_api.cpp native/shared/host_api.hpp native/shared/network.cpp native/shared/sound_api.cpp
+  runtime/js/native.js tools/build_ps5.py tools/bundle.mjs dependencies.lock.json
+  docs/DEPENDENCIES.md)
 
 die() { echo "setup-toolchain: $*" >&2; exit 1; }
 need() { command -v "$1" >/dev/null 2>&1 || die "missing host tool: $1"; }
@@ -58,10 +65,84 @@ need curl
 mkdir -p "$T"
 
 # --- framework checkout ---------------------------------------------------------------
-# A fresh checkout is cloned and set to the pinned commit; an existing one is left as it is.
+# A fresh checkout is cloned and set to the pinned commit; an existing one at another commit is moved
+# to it. Only the files patched below are put back for that: git refuses the move when anything else
+# was changed. The apps' PS5 build folders go too, because objects built with the headers of an earlier
+# payload SDK can look newer than the pinned SDK's files and would be kept. Preview builds and their
+# sandboxes stay.
 if [ ! -d "$R" ]; then
   git clone "$FRAMEWORK_URL" "$R" || die "cannot clone $FRAMEWORK_URL"
   git -C "$R" checkout "$FRAMEWORK_REV" || die "cannot check out $FRAMEWORK_REV in $R"
+elif [ "$(git -C "$R" rev-parse HEAD)" != "$FRAMEWORK_REV" ]; then
+  echo "moving the framework checkout to $FRAMEWORK_REV"
+  git -C "$R" cat-file -e "$FRAMEWORK_REV^{commit}" 2>/dev/null \
+    || git -C "$R" fetch "$FRAMEWORK_URL" "$FRAMEWORK_REV" || die "cannot fetch $FRAMEWORK_REV from $FRAMEWORK_URL"
+  rm -rf "$R"/.build/*/ps5
+  git -C "$R" checkout -- "${ALL_PATCHED_FILES[@]}" && git -C "$R" checkout --detach "$FRAMEWORK_REV" \
+    || die "cannot move $R to $FRAMEWORK_REV (other local changes there?)"
+fi
+
+# --- dependency-pins patch: ps5-homebrew-ui and ps5-opengl from their author's new account ---------
+# The framework pins both at addresses that are gone (github.com/blackbearreloaded, now BlackBearRevived)
+# and at older versions. Its lock file is rewritten from the pinned checkout's own text with the pins
+# above, and tools/build_ps5.py takes the ps5-opengl version from the lock instead of a fixed 1.0.0.
+# The build also copies ps5-homebrew-ui's sce_sys/param.json as the base of the title's: its newer
+# revisions declare HDR output and no VRR for that project's own app (attribute, attribute3), so both
+# are put back to 0, as before.
+# This runs first: the steps below read the lock.
+PINS_FILE=$R/tools/build_ps5.py
+PINS_MARKER='updates-helper: dependency pins'
+pins_in_lock() {
+  [ "$(lock_value platform.revision)" = "$PLATFORM_REV" ] && [ "$(lock_value platform.url)" = "$PLATFORM_URL" ] \
+    && [ "$(lock_value ps5OpenGL.version)" = "$OPENGL_VERSION" ] && [ "$(lock_value ps5OpenGL.sha256)" = "$OPENGL_SHA256" ] \
+    && [ "$(lock_value ps5OpenGL.manifestSha256)" = "$OPENGL_MANIFEST_SHA256" ]
+}
+if ! pins_in_lock; then
+  git -C "$R" show HEAD:dependencies.lock.json | node -e '
+    const [url, revision, version, sha256, manifestSha256] = process.argv.slice(1);
+    const lock = JSON.parse(require("fs").readFileSync(0, "utf8"));
+    if (!lock.platform.revision || !lock.ps5OpenGL.manifestSha256) process.exit(3);
+    Object.assign(lock.platform, {url, revision});
+    Object.assign(lock.ps5OpenGL, {version, sha256, manifestSha256});
+    process.stdout.write(JSON.stringify(lock, null, 2) + "\n");' \
+    "$PLATFORM_URL" "$PLATFORM_REV" "$OPENGL_VERSION" "$OPENGL_SHA256" "$OPENGL_MANIFEST_SHA256" \
+    > "$R/dependencies.lock.json.patching" \
+    || { rm -f "$R/dependencies.lock.json.patching"; die "dependency-pins patch: cannot rewrite $R/dependencies.lock.json (framework changed)"; }
+  mv "$R/dependencies.lock.json.patching" "$R/dependencies.lock.json"
+  pins_in_lock || die "dependency-pins patch: $R/dependencies.lock.json does not hold the pins"
+fi
+if ! grep -qF "$PINS_MARKER" "$PINS_FILE" 2>/dev/null; then
+  perl - "$PINS_FILE" <<'PERL' || die "dependency-pins patch: the expected lines were not found in $PINS_FILE (framework changed); the file was left as it was"
+my ($file) = @ARGV;
+local $/;
+open(my $in, '<', $file) or die "cannot read $file\n";
+my $source = <$in>;
+close $in;
+my @edits = (
+  ['GL_MANIFEST = LOCK["ps5OpenGL"]["manifestSha256"]' . "\n",
+   'GL_MANIFEST = LOCK["ps5OpenGL"]["manifestSha256"]' . "\n" .
+   'GL_VERSION = LOCK["ps5OpenGL"]["version"]  # updates-helper: dependency pins.' . "\n"],
+  ['DEPS / "ps5-opengl-sdk-1.0.0.tar.gz"', 'DEPS / f"ps5-opengl-sdk-{GL_VERSION}.tar.gz"'],
+  ['fetch("https://github.com/blackbearreloaded/ps5-opengl/releases/download/v1.0.0/ps5-opengl-sdk-1.0.0.tar.gz",',
+   'fetch(f"https://github.com/BlackBearRevived/ps5-opengl/releases/download/v{GL_VERSION}/ps5-opengl-sdk-{GL_VERSION}.tar.gz",'],
+  ['gl = DEPS / "ps5-opengl-sdk-1.0.0/sdk"', 'gl = DEPS / f"ps5-opengl-sdk-{GL_VERSION}/sdk"'],
+  ['"opengl_version": "1.0.0"', '"opengl_version": GL_VERSION'],
+  ['    param = json.loads((hui / "sce_sys/param.json").read_text())' . "\n",
+   '    param = json.loads((hui / "sce_sys/param.json").read_text())' . "\n" .
+   '    param.update(attribute=0, attribute3=0)  # updates-helper: dependency pins. No HDR or VRR declaration.' . "\n"],
+);
+for my $edit (@edits) {
+  my ($old, $new) = @$edit;
+  my $at = index($source, $old);
+  exit 3 if $at < 0 || index($source, $old, $at + 1) >= 0;
+  substr($source, $at, length $old) = $new;
+}
+open(my $out, '>', "$file.patching") or die "cannot write $file.patching\n";
+print $out $source;
+close $out or die "cannot write $file.patching\n";
+rename("$file.patching", $file) or die "cannot replace $file\n";
+PERL
+  grep -qF "$PINS_MARKER" "$PINS_FILE" || die "dependency-pins patch: $PINS_FILE is still unpatched"
 fi
 
 # --- seed .deps (build workarounds) ---------------------------------------------------
@@ -69,21 +150,21 @@ fi
 # complete checkout. The framework's build verifies the hashes again on every run.
 mkdir -p "$D"
 
-# The framework's pinned platform URL is not reachable; a mirror carries the same commit. The clone
-# is checked out at that commit, and the setup stops when the mirror does not have it.
-if [ ! -d "$D/platform" ]; then
+# The clone is checked out at the pinned commit. One at another commit is a clone of an earlier pin plus
+# the framework's own patches, nothing else (its build refuses other changes), so it is cloned again.
+# The old one goes only when the new one is complete.
+if [ ! -d "$D/platform" ] || [ "$(git -C "$D/platform" rev-parse HEAD)" != "$PLATFORM_REV" ]; then
   rm -rf "$D/platform.tmp"
-  git clone --branch "$PLATFORM_BRANCH" "$PLATFORM_URL" "$D/platform.tmp" \
-    || die "cannot fetch $D/platform (from $PLATFORM_URL)"
+  git clone "$PLATFORM_URL" "$D/platform.tmp" || die "cannot fetch $D/platform (from $PLATFORM_URL)"
   git -C "$D/platform.tmp" checkout --detach "$PLATFORM_REV" \
     || die "cannot fetch $D/platform (commit $PLATFORM_REV missing in $PLATFORM_URL)"
+  rm -rf "$D/platform"
   mv "$D/platform.tmp" "$D/platform"
 fi
 
-# The framework's own URL for this archive answers 404; a mirror release serves it. The download is
-# checked against the sha256 pinned in dependencies.lock.json, so other bytes stop the setup.
+# Checked against the sha256 pinned above, so other bytes stop the setup.
 if [ ! -f "$D/$OPENGL_NAME" ]; then
-  download "$OPENGL_URL" "$D/$OPENGL_NAME" "$(lock_value ps5OpenGL.sha256)"
+  download "$OPENGL_URL" "$D/$OPENGL_NAME" "$OPENGL_SHA256"
 fi
 
 # Python 3.12 cannot open the .deb's data.tar.zst, so the library is extracted here. The .deb is
@@ -104,25 +185,26 @@ fi
 
 # --- HTTP/2 libraries: libnghttp2.a and a libcurl.a built with it, under $T/http2 --------------
 # The framework links the pinned pacbrew libcurl.a, which has no HTTP/2, and one source site answers
-# every HTTP/1.1 request with 403. This builds libnghttp2 (library only) and the SAME curl version with
-# the options of the pacbrew recipe (ps5-payload-dev/pacbrew-repo v0.40.2, curl/PKGBUILD) plus nghttp2,
-# cross-compiled with the framework's payload SDK. OpenSSL, zlib, zstd and libpsl come from the pinned
+# every HTTP/1.1 request with 403. This builds libnghttp2 (library only) and a curl newer than
+# pacbrew's 8.18.0 (security fixes, such as CVE-2026-92392 in HTTP/2 uploads) with the options of the
+# pacbrew recipe (ps5-payload-dev/pacbrew-repo v0.40.2, curl/PKGBUILD) plus nghttp2, cross-compiled
+# with the framework's payload SDK. OpenSSL, zlib, zstd and libpsl come from the pinned
 # pacbrew archive the framework itself links (its sha256 in dependencies.lock.json), so curl is built
 # against the very libraries it is linked with. The results go to $H2/out, and the http2 patch below
 # points the PS5 link at them. Under $D this step only adds the framework's own pinned downloads when
-# they are missing (sdk.zip and its sdk/ folder, network-ports.tar.gz), as the framework's build would.
+# they are missing (sdk-<version>.zip and its sdk/ folder, network-ports.tar.gz), as the framework's build would.
 # Skipped when $H2/out/.complete names the same inputs (recipe revision, both tarballs, the pacbrew
 # archive, the SDK, the LLVM major version) and both libraries still hash to the values it recorded;
 # anything else rebuilds in a fresh directory. scripts/build.sh reads H2_RECIPE, NGHTTP2_SHA256 and
 # CURL_SHA256 from this file. Bump H2_RECIPE whenever the configure or CMake options below change.
 H2=$T/http2
 H2_RECIPE=2
-NGHTTP2_VERSION=1.71.0
+NGHTTP2_VERSION=1.72.0
 NGHTTP2_URL=https://github.com/nghttp2/nghttp2/releases/download/v$NGHTTP2_VERSION/nghttp2-$NGHTTP2_VERSION.tar.xz
-NGHTTP2_SHA256=c0f55121d88650e4b9227aec28cebaf664d2417ca60fe70be0f8d38829f52116
-CURL_VERSION=8.18.0
+NGHTTP2_SHA256=19c0d906518f5bdd83d15a682380c5feada51af719ba80060d0d8b770ee7ef6e
+CURL_VERSION=8.24.0
 CURL_URL=https://github.com/curl/curl/releases/download/curl-${CURL_VERSION//./_}/curl-$CURL_VERSION.tar.xz
-CURL_SHA256=40df79166e74aa20149365e11ee4c798a46ad57c34e4f68fd13100e2c9a91946
+CURL_SHA256=fc2186817a3966cc99567da5d7284bcd5ed0538d654a634f666ebeeeebe4b174
 PS5_SDK=$D/sdk/ps5-payload-sdk
 PORTS_ARCHIVE=$D/network-ports.tar.gz
 LLVM_BIN=${PS5_LLVM:-/opt/homebrew/opt/llvm@18/bin}
@@ -139,16 +221,21 @@ h2_built() {
     [ -f "$H2/out/lib/$lib" ] && grep -qxF "$lib $(sha256_of "$H2/out/lib/$lib")" "$stamp" || return 1
   done
 }
-# Unpack the framework's pinned payload SDK when it is missing.
+# Unpack the framework's pinned payload SDK when it is missing or of an earlier pin, with the same file
+# names and the same marker (sdk/.complete: the archive's sha256) as the framework's own build.
 ensure_sdk() {
-  [ ! -x "$PS5_SDK/bin/prospero-lld" ] || return 0
+  local sum zip
+  sum=$(lock_value sdk.sha256)
+  zip=$D/sdk-$(lock_value sdk.version).zip
+  [ ! -x "$PS5_SDK/bin/prospero-lld" ] || [ "$(cat "$D/sdk/.complete" 2>/dev/null)" != "$sum" ] || return 0
   need unzip
-  [ -f "$D/sdk.zip" ] || download "$(lock_value sdk.url)" "$D/sdk.zip" "$(lock_value sdk.sha256)"
-  [ "$(sha256_of "$D/sdk.zip")" = "$(lock_value sdk.sha256)" ] \
-    || die "$D/sdk.zip does not match the sha256 in dependencies.lock.json"
-  unzip -q -o "$D/sdk.zip" -d "$D/sdk" || die "cannot unpack $D/sdk.zip"
+  [ -f "$zip" ] || download "$(lock_value sdk.url)" "$zip" "$sum"
+  [ "$(sha256_of "$zip")" = "$sum" ] || die "$zip does not match the sha256 in dependencies.lock.json"
+  rm -rf "$D/sdk"
+  unzip -q -o "$zip" -d "$D/sdk" || die "cannot unpack $zip"
   chmod +x "$PS5_SDK"/bin/*
-  [ -x "$PS5_SDK/bin/prospero-lld" ] || die "$D/sdk.zip has an unexpected layout"
+  [ -x "$PS5_SDK/bin/prospero-lld" ] || die "$zip has an unexpected layout"
+  printf '%s\n' "$sum" > "$D/sdk/.complete"
 }
 if ! h2_built; then
   need make
@@ -203,7 +290,8 @@ if ! h2_built; then
     # the curl tool's xattr edit and the CA bundle fetch (only the library is built here; the title
     # passes its own CA file). Paths are given explicitly and pkg-config is turned off, so nothing of
     # the host can be picked up; the features match the pinned build (alt-svc AsynchDNS HSTS
-    # HTTPS-proxy IPv6 Largefile libz NTLM PSL SSL threadsafe TLS-SRP UnixSockets zstd) plus HTTP2.
+    # HTTPS-proxy IPv6 Largefile libz PSL SSL threadsafe UnixSockets zstd) plus HTTP2, less NTLM and
+    # TLS-SRP, which curl has dropped.
     cd "$B/curl-$CURL_VERSION" || exit 14
     ./configure --prefix=/user/homebrew --host=x86_64-pc-freebsd \
       --enable-static --disable-shared --with-openssl="$B/deps" \
@@ -215,7 +303,7 @@ if ! h2_built; then
     make -C lib -j 6 libcurl.la >"$B/curl-build.log" 2>&1 || exit 16
   ) || die "http2 libraries: the build failed (exit $?, 11-13 nghttp2, 15-16 curl); see the logs in $B"
   # curl's configure drops a library it cannot use with only a warning: each one must be in.
-  for feature in USE_NGHTTP2 USE_OPENSSL HAVE_LIBZ HAVE_ZSTD USE_LIBPSL USE_THREADS_POSIX; do
+  for feature in USE_NGHTTP2 USE_OPENSSL CURL_HAVE_ZLIB HAVE_ZSTD USE_LIBPSL HAVE_THREADS_POSIX USE_RESOLV_THREADED; do
     grep -qx "#define $feature 1" "$B/curl-$CURL_VERSION/lib/curl_config.h" \
       || die "http2 libraries: curl was configured without $feature; see $B/curl-configure.log"
   done
@@ -231,78 +319,6 @@ if ! h2_built; then
   rm -rf "$H2/out" && mv "$H2/out.tmp" "$H2/out"
   rm -rf "$B"
   h2_built || die "http2 libraries: $H2/out does not match its stamp after the build"
-fi
-
-# --- payload SDK start-up code: firmware 14.x ------------------------------------------------
-# lapy.elf, the helper that gets the title its file-system access, starts with the SDK's crt1.o,
-# whose table of kernel addresses per firmware ends at 13.60 in the pinned SDK (0.42). On a firmware
-# that is not in the table the helper ends before its main() and the title reads nothing (issue #2).
-# This builds crt1.o again from the SDK's own source at the same release, with the 14.x entry of the
-# SDK's later source (commit dfcd88c, 14.00 to 14.42; no release has all of it yet), and puts it in
-# place of the unpacked SDK's crt1.o. Without the entry the same build gives the released crt1.o's
-# code, instruction for instruction (checked with LLVM 18.1.8). Skipped when $CRT/.complete names the
-# same inputs and the SDK's crt1.o still hashes to the value it recorded. scripts/build.sh reads
-# CRT_RECIPE and SDK_SRC_REV from this file. Bump CRT_RECIPE whenever the entry below changes; drop
-# this step once the framework pins an SDK that knows these firmwares.
-CRT=$T/sdk-crt
-CRT_RECIPE=1
-SDK_SRC_URL=https://github.com/ps5-payload-dev/sdk.git
-SDK_SRC_VERSION=0.42
-SDK_SRC_REV=4eb701204fc3f8d31e84cf8ca272974e2be9c867
-CRT1=$PS5_SDK/target/lib/crt1.o
-CRT_INPUTS=$(printf '%s\n' "recipe $CRT_RECIPE" "source $SDK_SRC_REV" "llvm $LLVM_MAJOR")
-crt_built() {
-  [ -f "$CRT/.complete" ] && [ -f "$CRT1" ] && [ "$(head -n 3 "$CRT/.complete")" = "$CRT_INPUTS" ] \
-    && grep -qxF "crt1.o $(sha256_of "$CRT1")" "$CRT/.complete"
-}
-if ! crt_built; then
-  need make
-  [ "$(lock_value sdk.version)" = "$SDK_SRC_VERSION" ] \
-    || die "sdk crt: the framework pins SDK $(lock_value sdk.version), this step is for $SDK_SRC_VERSION"
-  ensure_sdk
-  echo "building the payload SDK's crt1.o with firmware 14.x"
-  rm -rf "$CRT"
-  git init -q "$CRT/src" && git -C "$CRT/src" fetch -q --depth 1 "$SDK_SRC_URL" "$SDK_SRC_REV" \
-    && git -C "$CRT/src" checkout -q --detach "$SDK_SRC_REV" \
-    || die "sdk crt: cannot fetch commit $SDK_SRC_REV from $SDK_SRC_URL"
-  perl - "$CRT/src/crt/kernel.c" <<'PERL' || die "sdk crt: the end of the firmware table was not found exactly once in crt/kernel.c"
-my ($file) = @ARGV;
-local $/;
-open(my $in, '<', $file) or die "cannot read $file\n";
-my $source = <$in>;
-close $in;
-my $entry = <<'C';
-  case 0x14000000:
-  case 0x14100000:
-  case 0x14200000:
-  case 0x14220000:
-  case 0x14230000:
-  case 0x14400000:
-  case 0x14420000:
-    KERNEL_ADDRESS_TEXT_BASE        = KERNEL_ADDRESS_DATA_BASE - 0x0CE0000;
-    KERNEL_ADDRESS_ALLPROC          = KERNEL_ADDRESS_DATA_BASE + 0x28D9EA0;
-    KERNEL_ADDRESS_SECURITY_FLAGS   = KERNEL_ADDRESS_DATA_BASE + 0x0DA4064;
-    KERNEL_ADDRESS_ROOTVNODE        = KERNEL_ADDRESS_DATA_BASE + 0x315B510;
-    KERNEL_ADDRESS_BUS_DATA_DEVICES = KERNEL_ADDRESS_DATA_BASE + 0x20A8878;
-    KERNEL_OFFSET_VMSPACE_P_ROOT    = 0x1d0;
-    KERNEL_OFFSET_VMSPACE_VM_PMAP   = 0x2e8;
-    break;
-
-C
-exit 3 if index($source, 'case 0x14') >= 0;
-my $count = ($source =~ s/^(?=  default:\n    return -ENOSYS;\n)/$entry/mg);
-exit 3 unless $count && $count == 1;
-open(my $out, '>', $file) or die "cannot write $file\n";
-print $out $source;
-close $out or die "cannot write $file\n";
-PERL
-  (
-    unset DESTDIR CFLAGS CXXFLAGS CPPFLAGS LDFLAGS LIBS CPATH C_INCLUDE_PATH LIBRARY_PATH
-    make -C "$CRT/src/crt" LLVM_CONFIG="$LLVM_BIN/llvm-config" crt1.o >"$CRT/build.log" 2>&1
-  ) || die "sdk crt: the build failed; see $CRT/build.log"
-  cp "$CRT/src/crt/crt1.o" "$CRT1" || die "sdk crt: cannot replace $CRT1"
-  { printf '%s\n' "$CRT_INPUTS"; printf 'crt1.o %s\n' "$(sha256_of "$CRT1")"; } > "$CRT/.complete"
-  crt_built || die "sdk crt: $CRT1 does not match its stamp after the build"
 fi
 
 # --- data-root patch: the framework writes its cache and app.log under /data/patch-radar ---
@@ -676,114 +692,40 @@ PERL
     || die "numeric-firmware patch: $FIRMWARE_FILE or $FIRMWARE_HEADER is still unpatched"
 fi
 
-# --- request-pool patch: four services for requests answered in memory, so four run at once ---
-# The framework has one such service with one network thread, so Http.request calls run one after
-# another. Routing only: the download service and the Service class's own work are untouched.
-# Applied once (marker comment); every piece of source it replaces must be there exactly once, or
-# nothing is written.
+# --- request-pool size patch: the framework's pool of request services, REQUEST_POOL_SIZE wide --------
+# The framework answers requests in memory on six services, each with a network thread of its own. This
+# makes the pool as wide as the JS client's total width, so a request it sends never waits for a
+# member. The one line that sets the width must be there exactly once, as the framework's or as patched
+# here for another size, or nothing is written. scripts/build.sh reads REQUEST_POOL_SIZE from this file.
 POOL_FILE=$R/native/shared/network.cpp
-POOL_MARKER='updates-helper: request pool'
-if ! grep -qF "$POOL_MARKER" "$POOL_FILE" 2>/dev/null; then
-  [ -f "$POOL_FILE" ] || die "request-pool patch: $POOL_FILE is missing (framework changed)"
-  perl - "$POOL_FILE" <<'PERL' || die "request-pool patch: the expected lines were not found in $POOL_FILE (framework changed); the file was left as it was"
-my ($file) = @ARGV;
+REQUEST_POOL_SIZE=8
+SIZE_MARKER='updates-helper: request pool size'
+SIZE_LINE="constexpr unsigned request_workers = $REQUEST_POOL_SIZE, max_requests = 16; // $SIZE_MARKER."
+if ! grep -qxF "$SIZE_LINE" "$POOL_FILE" 2>/dev/null; then
+  [ -f "$POOL_FILE" ] || die "request-pool size patch: $POOL_FILE is missing (framework changed)"
+  perl - "$POOL_FILE" "$SIZE_LINE" "$SIZE_MARKER" <<'PERL' || die "request-pool size patch: the line that sets the pool's width was not found exactly once in $POOL_FILE (framework changed); the file was left as it was"
+my ($file, $line, $marker) = @ARGV;
 local $/;
 open(my $in, '<', $file) or die "cannot read $file\n";
 my $source = <$in>;
 close $in;
-
-my @edits = (
-  # 1. Service: a load figure for the routing.
-  [q{  bool running() const { return running_; }
-}, q{  bool running() const { return running_; }
-  // updates-helper: request pool. Tasks still to finish, for picking the least busy pool member. A
-  // full queue (finished tasks count until they are polled) reports no room at all.
-  unsigned unfinished() {
-    std::lock_guard lock(mutex_);
-    if (jobs_.size() >= max_jobs) return ~0u;
-    unsigned count = 0;
-    for (const auto& job : jobs_) if (!job->finalized) ++count;
-    return count;
-  }
-}],
-  # 2. The one request service becomes four.
-  [q{Service requests{false};
-}, q{// updates-helper: request pool. Four of them, each with a network thread of its own, so four tasks
-// answered in memory run at once instead of one after another.
-std::array<Service, 4> requests{Service{false}, Service{false}, Service{false}, Service{false}};
-}],
-  # 3. Routing: start, stop, enqueue, cancel and poll cover every pool member.
-  [q{// Without the request service, tasks answered in memory queue behind downloads as they did before it.
-bool start() {
-  if (!service.start()) return false;
-  if (!requests.start()) platform_log(("requests share the download thread, theirs did not start: " + requests.error()).c_str());
-  return true;
-}
-void stop() { requests.stop(); service.stop(); }
-std::uint32_t enqueue(Request request, std::string& error) {
-  Service& target = request.destination.empty() && requests.running() ? requests : service;
-  return target.enqueue(std::move(request), error);
-}
-void cancel(std::uint32_t id) { requests.cancel(id); service.cancel(id); }
-std::vector<Snapshot> poll() {
-  std::vector<Snapshot> out = service.poll();
-  for (Snapshot& snapshot : requests.poll()) out.push_back(std::move(snapshot));
-  return out;
-}
-}, q{// updates-helper: request pool. Without a running pool member, tasks answered in memory queue behind
-// downloads as they did before the request service.
-bool start() {
-  if (!service.start()) return false;
-  for (Service& member : requests)
-    if (!member.start()) platform_log(("a request service did not start and is left out: " + member.error()).c_str());
-  return true;
-}
-void stop() { for (Service& member : requests) member.stop(); service.stop(); }
-std::uint32_t enqueue(Request request, std::string& error) {
-  // A task answered in memory goes to the least busy running pool member; the first one wins a tie.
-  Service* target = &service;
-  if (request.destination.empty()) {
-    unsigned least = 0;
-    for (Service& member : requests) {
-      if (!member.running()) continue;
-      const unsigned load = member.unfinished();
-      if (target == &service || load < least) { target = &member; least = load; }
-    }
-  }
-  return target->enqueue(std::move(request), error);
-}
-void cancel(std::uint32_t id) { for (Service& member : requests) member.cancel(id); service.cancel(id); }
-std::vector<Snapshot> poll() {
-  std::vector<Snapshot> out = service.poll();
-  for (Service& member : requests)
-    for (Snapshot& snapshot : member.poll()) out.push_back(std::move(snapshot));
-  return out;
-}
-}],
-);
-
-for my $edit (@edits) {
-  my ($old, $new) = @$edit;
-  my $at = index($source, $old);
-  exit 3 if $at < 0 || index($source, $old, $at + 1) >= 0;
-  substr($source, $at, length $old) = $new;
-}
+my $count = ($source =~ s{^constexpr unsigned request_workers = \d+, max_requests = 16;(?: // \Q$marker\E\.)?$}{$line}mg);
+exit 3 unless $count && $count == 1;
 open(my $out, '>', "$file.patching") or die "cannot write $file.patching\n";
 print $out $source;
 close $out or die "cannot write $file.patching\n";
 rename("$file.patching", $file) or die "cannot replace $file\n";
 PERL
-  grep -qF "$POOL_MARKER" "$POOL_FILE" || die "request-pool patch: $POOL_FILE is still unpatched"
+  grep -qxF "$SIZE_LINE" "$POOL_FILE" || die "request-pool size patch: $POOL_FILE does not set $REQUEST_POOL_SIZE members after patching"
 fi
 
 # --- request-pool stats patch: the pool says in the log what it did -----------------------------
-# On the console the four pool members did not make a refresh faster, and nothing in the source says
-# why. This adds numbers to the log, and changes nothing else: one line when the pool starts
-# ("request pool: N of 4 members running") and a summary every 50 requests or 10 seconds, whichever
-# comes first ("request pool: served a/b/c/d, peak overlap K, ..."): how many requests each member
+# This adds numbers to the log, and changes nothing else: one line when the pool starts
+# ("request pool: N of 8 members running") and a summary every 50 requests or 10 seconds, whichever
+# comes first ("request pool: served a/b/c/..., peak overlap K, ..."): how many requests each member
 # served, how many ran at the same moment, and where the time of a request went (waiting for a
 # member, name lookup, connecting, TLS, the server's answer). No line per request, no addresses.
-# Needs the request-pool patch above. Applied once (marker comment); every piece of source it
+# Applied once (marker comment); every piece of source it
 # replaces must be there exactly once, or nothing is written.
 STATS_MARKER='updates-helper: request pool stats'
 if ! grep -qF "$STATS_MARKER" "$POOL_FILE" 2>/dev/null; then
@@ -797,7 +739,6 @@ my @edits;
 
 # 1. When a task was queued, to tell how long it waited for a pool member.
 my $job_old = <<'CPP';
-  unsigned retries = 0, splits = 0;
   bool ranged = false, known = false, checkpoint_ready = false, recovering = false;
 CPP
 my $job_new = $job_old . <<'CPP';
@@ -815,7 +756,7 @@ my $class_new = <<'CPP' . $class_old;
 // served, how many ran at the same moment and where their time went. Numbers only: no address, no id.
 struct PoolStats {
   std::mutex mutex;
-  std::array<unsigned, 4> served{};
+  std::array<unsigned, request_workers> served{};
   unsigned busy = 0, peak = 0, requests = 0, transfers = 0, connections = 0, failed = 0, cancelled = 0;
   // Microseconds, summed over the requests of one line.
   std::uint64_t waited = 0, ran = 0, lookup = 0, connect = 0, tls = 0, answer = 0, total = 0;
@@ -834,10 +775,14 @@ void pool_summary(char* line, std::size_t size, Clock::time_point now) {
   const auto each = [](std::uint64_t sum, unsigned count) {
     return static_cast<unsigned long long>(count ? sum / count / 1000 : 0);
   };
+  // "a/b/c/...": the requests each member served, at most 11 characters a member.
+  char served[request_workers * 11 + 1] = "";
+  for (std::size_t i = 0, used = 0; i < s.served.size(); ++i)
+    used += static_cast<std::size_t>(std::snprintf(served + used, sizeof served - used, "%s%u", i ? "/" : "", s.served[i]));
   std::snprintf(line, size,
-    "request pool: served %u/%u/%u/%u, peak overlap %u, %u requests in %llums, work %llums, avg ms wait=%llu run=%llu, "
+    "request pool: served %s, peak overlap %u, %u requests in %llums, work %llums, avg ms wait=%llu run=%llu, "
     "%u transfers avg ms lookup=%llu connect=%llu tls=%llu answer=%llu total=%llu, %u new connections, %u failed, %u cancelled",
-    s.served[0], s.served[1], s.served[2], s.served[3], s.peak, s.requests,
+    served, s.peak, s.requests,
     static_cast<unsigned long long>(pool_us(now - s.since) / 1000), static_cast<unsigned long long>(s.ran / 1000),
     each(s.waited, s.requests), each(s.ran, s.requests), s.transfers, each(s.lookup, s.transfers),
     each(s.connect, s.transfers), each(s.tls, s.transfers), each(s.answer, s.transfers), each(s.total, s.transfers),
@@ -946,16 +891,21 @@ push @edits, [$loop_old, $loop_new];
 
 # 5. One line at the start: how many members run.
 my $start_old = <<'CPP';
-  for (Service& member : requests)
-    if (!member.start()) platform_log(("a request service did not start and is left out: " + member.error()).c_str());
+  for (Service& worker : requests) if (!worker.start()) {
+    platform_log(("a request thread did not start: " + worker.error()).c_str());
+    break;
+  }
   return true;
 }
 CPP
 my $start_new = <<'CPP';
   unsigned running = 0;
-  for (Service& member : requests) {
-    if (member.start()) ++running;
-    else platform_log(("a request service did not start and is left out: " + member.error()).c_str());
+  for (Service& worker : requests) {
+    if (!worker.start()) {
+      platform_log(("a request thread did not start: " + worker.error()).c_str());
+      break;
+    }
+    ++running;
   }
   // updates-helper: request pool stats.
   platform_log(("request pool: " + std::to_string(running) + " of " + std::to_string(requests.size()) + " members running").c_str());
@@ -966,10 +916,10 @@ push @edits, [$start_old, $start_new];
 
 # 6. The rest is reported when the pool stops.
 my $stop_old = <<'CPP';
-void stop() { for (Service& member : requests) member.stop(); service.stop(); }
+void stop() { for (Service& worker : requests) worker.stop(); service.stop(); }
 CPP
 my $stop_new = <<'CPP';
-void stop() { for (Service& member : requests) member.stop(); pool_flush(); service.stop(); }
+void stop() { for (Service& worker : requests) worker.stop(); pool_flush(); service.stop(); }
 CPP
 push @edits, [$stop_old, $stop_new];
 
@@ -985,85 +935,6 @@ close $out or die "cannot write $file.patching\n";
 rename("$file.patching", $file) or die "cannot replace $file\n";
 PERL
   grep -qF "$STATS_MARKER" "$POOL_FILE" || die "request-pool stats patch: $POOL_FILE is still unpatched"
-fi
-
-# --- request-pool size patch: the pool's width is one constant, REQUEST_POOL_SIZE members ----------
-# The two patches above make four members (four in several places). This turns that into one
-# constant, request_pool_size, and the stats line into one that prints any number of members. The
-# size matches the JS client's total width, so a request it sends never waits for a member. A
-# checkout patched by this step for another size gets the new number in place; one with the
-# four-member code is upgraded; anything else stops the setup with the file left as it was.
-# scripts/build.sh reads REQUEST_POOL_SIZE from this file.
-REQUEST_POOL_SIZE=8
-SIZE_MARKER='updates-helper: request pool size'
-SIZE_LINE="constexpr std::size_t request_pool_size = $REQUEST_POOL_SIZE; // $SIZE_MARKER."
-if ! grep -qxF "$SIZE_LINE" "$POOL_FILE" 2>/dev/null; then
-  perl - "$POOL_FILE" "$REQUEST_POOL_SIZE" "$SIZE_MARKER" <<'PERL' || die "request-pool size patch: neither the four-member pool of the request-pool patches nor an earlier size line was found exactly once in $POOL_FILE (framework changed); the file was left as it was"
-my ($file, $size, $marker) = @ARGV;
-local $/;
-open(my $in, '<', $file) or die "cannot read $file\n";
-my $source = <$in>;
-close $in;
-my $line = "constexpr std::size_t request_pool_size = $size; // $marker.";
-
-my @found;
-while ($source =~ /^constexpr std::size_t request_pool_size = (\d+); \/\/ \Q$marker\E\.$/mg) {
-  push @found, [$-[0], $+[0] - $-[0]];
-}
-if (@found) {
-  # Patched before for another size: only the number changes.
-  exit 3 if @found != 1;
-  substr($source, $found[0][0], $found[0][1]) = $line;
-} else {
-  my @edits;
-  # 1. std::index_sequence, for building the pool at any size.
-  push @edits, ["#include <unistd.h>\n", "#include <unistd.h>\n#include <utility> // $marker (std::index_sequence)\n"];
-  # 2. The constant, ahead of the stats that count per member.
-  my $stats_anchor = "// updates-helper: request pool stats. What the pool members did, for the log: how many requests each\n";
-  push @edits, [$stats_anchor, <<"CPP" . $stats_anchor];
-// $marker. How many request services (pool members) run the tasks answered in memory,
-// each with a network thread, a curl multi handle and a connection cache of its own. As wide as the
-// app's JS client is in total, so a request it sends never waits here for a member.
-$line
-
-CPP
-  # 3. The stats count one entry per member.
-  push @edits, ["  std::array<unsigned, 4> served{};\n", "  std::array<unsigned, request_pool_size> served{};\n"];
-  # 4. The stats line prints however many members there are.
-  push @edits, [qq{  std::snprintf(line, size,\n    "request pool: served %u/%u/%u/%u, peak overlap %u, }, <<"CPP" . qq{  std::snprintf(line, size,\n    "request pool: served %s, peak overlap %u, }];
-  // $marker. "a/b/c/...": the requests each member served, at most 11 characters a member.
-  char served[request_pool_size * 11 + 1] = "";
-  for (std::size_t i = 0, used = 0; i < s.served.size(); ++i)
-    used += static_cast<std::size_t>(std::snprintf(served + used, sizeof served - used, "%s%u", i ? "/" : "", s.served[i]));
-CPP
-  push @edits, ["    s.served[0], s.served[1], s.served[2], s.served[3], s.peak, s.requests,\n", "    served, s.peak, s.requests,\n"];
-  # 5. The pool itself, request_pool_size members (a Service can be neither copied nor moved).
-  push @edits, [<<'CPP', <<"CPP"];
-// updates-helper: request pool. Four of them, each with a network thread of its own, so four tasks
-// answered in memory run at once instead of one after another.
-std::array<Service, 4> requests{Service{false}, Service{false}, Service{false}, Service{false}};
-CPP
-// updates-helper: request pool. request_pool_size of them, each with a network thread of its own, so
-// that many tasks answered in memory run at once instead of one after another.
-// $marker. Built in place for any size: a Service can be neither copied nor moved.
-template <std::size_t... Member> std::array<Service, sizeof...(Member)> make_request_pool(std::index_sequence<Member...>) {
-  return {((void)Member, Service{false})...};
-}
-std::array<Service, request_pool_size> requests = make_request_pool(std::make_index_sequence<request_pool_size>{});
-CPP
-  for my $edit (@edits) {
-    my ($old, $new) = @$edit;
-    my $at = index($source, $old);
-    exit 3 if $at < 0 || index($source, $old, $at + 1) >= 0;
-    substr($source, $at, length $old) = $new;
-  }
-}
-open(my $out, '>', "$file.patching") or die "cannot write $file.patching\n";
-print $out $source;
-close $out or die "cannot write $file.patching\n";
-rename("$file.patching", $file) or die "cannot replace $file\n";
-PERL
-  grep -qxF "$SIZE_LINE" "$POOL_FILE" || die "request-pool size patch: $POOL_FILE does not set $REQUEST_POOL_SIZE members after patching"
 fi
 
 # --- sound-loop patch (v2): Sound.loop(name, {volume}) and Sound.stopLoop() for menu music -------
@@ -1518,7 +1389,7 @@ PERL
     || die "client-name patch: $CLIENT_FILE does not name $CLIENT_NAME after patching"
 fi
 
-# --- http2 patch (v2): the title speaks HTTP/2 (ALPN over TLS) and links the HTTP/2 libraries -------
+# --- http2 patch (v3): the title speaks HTTP/2 (ALPN over TLS) and links the HTTP/2 libraries -------
 # One source site answers every HTTP/1.1 request with 403 and HTTP/2 with 200. The PS5 link takes
 # libcurl.a and libnghttp2.a from $H2/out (built above) instead of the pinned libcurl.a without HTTP/2;
 # the other network libraries stay the pinned ones. Every request, image load and ranged fetch of the
@@ -1529,10 +1400,12 @@ fi
 # CURL_HTTP_VERSION_2TLS (CURLE_UNSUPPORTED_PROTOCOL), and the transport setup would then fail every
 # request. The patched source asks for HTTP/1.1 instead when that call is refused. A network.cpp with
 # the first version of this patch is upgraded in place; build_ps5.py is the same in both versions.
+# v3: libcurl 8.20 and later wait for name lookups still under way when a multi handle is closed, so
+# leaving the app could hang; the patched source asks for the earlier behaviour.
 # Applied once per file (marker comment); every piece of source it replaces must be there exactly
 # once, as the framework's or as the first version wrote it, or no file is written.
 HTTP2_FILES=(tools/build_ps5.py native/shared/network.cpp)
-HTTP2_MARKERS=('updates-helper: http2' 'updates-helper: http2 v2')
+HTTP2_MARKERS=('updates-helper: http2' 'updates-helper: http2 v3')
 http2_patched() {
   local i
   for i in 0 1; do grep -qF "${HTTP2_MARKERS[$i]}" "$R/${HTTP2_FILES[$i]}" 2>/dev/null || return 1; done
@@ -1600,9 +1473,19 @@ my $files_new = $files_old . <<'CPP';
   // HTTP/1.1 it waits in the socket. So the download service keeps HTTP/1.1, as the framework had it.
   if (files_) set(CURLOPT_HTTP_VERSION, static_cast<long>(CURL_HTTP_VERSION_1_1));
 CPP
-# The first version wrote the same download line: it stays as it is.
-$edits{$network_rel} = [[[$version_first, $version_new], [$version_old, $version_new]],
-                        [[$files_new, $files_new], [$files_old, $files_new]]];
+my $multi_old = <<'CPP';
+  if (!multi_) { error_ = "curl multi initialization failed"; stop(); return false; }
+CPP
+my $multi_new = $multi_old . <<'CPP';
+  // updates-helper: http2 v3. Since 8.20 curl_multi_cleanup waits for name lookups still under way,
+  // several seconds each with no answer from the DNS server; before, it let them go. This asks for that,
+  // so leaving the app does not hang. CURLMOPT_QUICK_EXIT by its number: the pinned 8.18.0 headers do not
+  // name it. A libcurl that does not know it refuses it, and does not wait either.
+  (void)curl_multi_setopt(multi_, static_cast<CURLMoption>(21), 1L);
+CPP
+# What an earlier version already wrote stays as it is.
+$edits{$network_rel} = [[[$version_new, $version_new], [$version_first, $version_new], [$version_old, $version_new]],
+                        [[$files_new, $files_new], [$files_old, $files_new]], [[$multi_old, $multi_new]]];
 
 # Each file that lacks its marker is patched; all are written or none.
 my %patched;
@@ -1631,7 +1514,36 @@ for my $file (sort keys %patched) {
   rename("$file.patching", $file) or die "cannot replace $file\n";
 }
 PERL
-  http2_patched || die "http2 patch: ${HTTP2_FILES[*]} in $R are still not at v2"
+  http2_patched || die "http2 patch: ${HTTP2_FILES[*]} in $R are still not at v3"
+fi
+
+# --- shipped dependency list (part of the dependency-pins patch) ---------------------------------
+# The title ships the framework's docs/DEPENDENCIES.md as notices/SOURCES.md, which has to name the
+# versions really linked: ps5-homebrew-ui, ps5-opengl, curl and nghttp2. It is written from the pinned
+# checkout's own text every time and replaced when it differs.
+git -C "$R" show HEAD:docs/DEPENDENCIES.md | node -e '
+  const [rev, gl, curl, curlUrl, nghttp2, nghttp2Url] = process.argv.slice(1);
+  let text = require("fs").readFileSync(0, "utf8");
+  for (const [from, to] of [
+    [/(\| ps5-homebrew-ui \|.*revision `)[0-9a-f]{40}`/, `$1${rev}\``],
+    [/(\| ps5-opengl \| SDK )[0-9.]+;/, `$1${gl};`],
+    [/(\| PacBrew networking ports \|.*archive: )curl [0-9.]+ \(curl license\), /, "$1"],
+    [/(?=\| Mozilla CA certificates \|)/, `| curl and nghttp2 | curl ${curl} (curl license) and nghttp2 ${nghttp2} (MIT), built by Patch Radar with HTTP/2 from ${curlUrl} and ${nghttp2Url}, instead of the curl of the PacBrew networking ports; the curl entry in \`networking/SOURCES.json\` names that one, for the license text only. |\n`],
+    [/https:\/\/github\.com\/blackbearreloaded\/ps5-homebrew-ui/, "https://github.com/BlackBearRevived/ps5-homebrew-ui"],
+    [/\[ps5-opengl [0-9.]+\]\(https:\/\/github\.com\/blackbearreloaded\/ps5-opengl\/releases\/tag\/v[0-9.]+\)/,
+      `[ps5-opengl ${gl}](https://github.com/BlackBearRevived/ps5-opengl/releases/tag/v${gl})`],
+  ]) {
+    if (!from.test(text)) { console.error(`not found: ${from}`); process.exit(3); }
+    text = text.replace(from, to);
+  }
+  process.stdout.write(text);' \
+  "$PLATFORM_REV" "$OPENGL_VERSION" "$CURL_VERSION" "$CURL_URL" "$NGHTTP2_VERSION" "$NGHTTP2_URL" \
+  > "$R/docs/DEPENDENCIES.md.patching" \
+  || { rm -f "$R/docs/DEPENDENCIES.md.patching"; die "dependency-pins patch: cannot rewrite $R/docs/DEPENDENCIES.md (framework changed)"; }
+if cmp -s "$R/docs/DEPENDENCIES.md.patching" "$R/docs/DEPENDENCIES.md"; then
+  rm -f "$R/docs/DEPENDENCIES.md.patching"
+else
+  mv "$R/docs/DEPENDENCIES.md.patching" "$R/docs/DEPENDENCIES.md"
 fi
 
 # --- Python venv (3.12, from mise) ----------------------------------------------------

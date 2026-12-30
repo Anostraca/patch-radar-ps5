@@ -7,7 +7,7 @@ See [LICENSE](LICENSE).
 
 ## PS5 React
 
-Patch Radar is built on PS5 React, pinned to commit `7ebb91f44707f7d5e5728bdc7e5bb0f177021e3b`.
+Patch Radar is built on PS5 React, pinned to commit `0aa4a6b70b9e2e9e377c2585e7c93d979d3f55bc`.
 Its framework-owned code is GPL-3.0-or-later with an additional attribution term (GPLv3 section
 7(b); a copy is in [LICENSE-ATTRIBUTION](LICENSE-ATTRIBUTION)), which requires this credit to be
 kept:
@@ -46,7 +46,7 @@ you distribute. At the pinned commit it covers, among others:
 | HarfBuzz | Old MIT licence |
 | SheenBidi | Apache-2.0 |
 | stb_image | public domain or MIT |
-| curl, OpenSSL, zlib, zstd, libpsl (networking ports) | their own licences, in `notices/networking/` |
+| curl, nghttp2, OpenSSL, zlib, zstd, libpsl (networking) | their own licences, in `notices/networking/` |
 | libarchive, liblzma, bzip2 (archive ports) | BSD, public domain, bzip2 licence |
 | Mozilla CA certificates (`certs/cacert.pem`) | MPL-2.0 |
 | UnRAR (only in the separate `rar-extract.elf`) | UnRAR licence |
@@ -71,17 +71,24 @@ the zip (off by default until a console run without them has been checked).
 The complete corresponding source of a Patch Radar build is:
 
 1. this repository, at the tag of the release;
-2. PS5 React at commit `7ebb91f44707f7d5e5728bdc7e5bb0f177021e3b`, with the dependencies and
-   revisions pinned in its `dependencies.lock.json` (`scripts/setup-toolchain.sh` names the
-   mirror used for the two that are no longer at their original address);
-3. the six local framework patches that `scripts/setup-toolchain.sh` applies:
+2. PS5 React at commit `0aa4a6b70b9e2e9e377c2585e7c93d979d3f55bc`, with the dependencies and
+   revisions pinned in its `dependencies.lock.json`, except two that come from their author's new
+   account in newer versions: ps5-homebrew-ui
+   (https://github.com/BlackBearRevived/ps5-homebrew-ui) at commit
+   `c47ef8ec011123c0e44a86d844a4f0a5f3073d5a` and the ps5-opengl SDK 1.0.5
+   (https://github.com/BlackBearRevived/ps5-opengl);
+3. curl 8.24.0 and nghttp2 1.72.0, from the release tarballs `scripts/setup-toolchain.sh` names;
+4. the nine local framework patches that `scripts/setup-toolchain.sh` applies:
    - data root: the framework's cache and log go to `/data/patch-radar`;
    - firmware detection: the console's own firmware version is reported;
-   - request pool: four request services instead of one;
+   - request pool size: eight request services instead of six;
    - request pool stats: a short summary of what the pool did, in the log;
    - sound loop: looping playback of one clip, used for the menu music;
    - utc offset (v2): the console's local time offset from UTC, for the header clock, read
      through a direct import of `sceKernelConvertUtcToLocaltime` with the C library's local
-     time as a second witness.
+     time as a second witness;
+   - client name: every request names the app and its version;
+   - HTTP/2 (v3): requests use HTTP/2 where the server offers it, through the libraries of item 3;
+   - dependency pins: the two newer versions named in item 2.
 
 Running `scripts/setup-toolchain.sh` and `scripts/build.sh` reproduces the build from these.

@@ -213,16 +213,18 @@ python3 scripts/make-music.py   # regenerates the original menu music (app/asset
 
 The toolchain lives outside the project, in `$PATCH_RADAR_TOOLCHAIN` (default
 `$HOME/.cache/patch-radar`). `setup-toolchain.sh` checks out
-[PS5 React](https://github.com/half144/ps5-react) at commit
-`7ebb91f44707f7d5e5728bdc7e5bb0f177021e3b`, fetches two framework dependencies whose original
-URLs are gone from a mirror, builds libnghttp2 1.71.0 and libcurl 8.18.0 with HTTP/2 for the
-console from their release tarballs (pinned by sha256, built in `$PATCH_RADAR_TOOLCHAIN/http2`),
-and applies nine local patches to the framework and its payload SDK:
+[PS5 React](https://github.com/devhalf2/ps5-react) at commit
+`0aa4a6b70b9e2e9e377c2585e7c93d979d3f55bc` (an older checkout is moved to it), fetches two framework
+dependencies from their author's new account
+([ps5-homebrew-ui](https://github.com/BlackBearRevived/ps5-homebrew-ui) and
+[ps5-opengl](https://github.com/BlackBearRevived/ps5-opengl)), builds libnghttp2 1.72.0 and libcurl
+8.24.0 with HTTP/2 for the console from their release tarballs (pinned by sha256, built in
+`$PATCH_RADAR_TOOLCHAIN/http2`), and applies nine local patches to the framework:
 
 1. **Data root**: the framework's cache and log go to `/data/patch-radar`.
 2. **Firmware detection**: the console's own firmware version is reported.
-3. **Request pool**: eight request services instead of one, set by one constant
-   (`request_pool_size`); a checkout patched with the earlier four-member pool is upgraded.
+3. **Request pool size**: eight request services instead of the framework's six, set by one constant
+   (`request_workers`).
 4. **Request pool stats**: a short summary of what the pool did, in the log.
 5. **Sound loop**: looping playback of a clip, used for the menu music (three tracks played in
    rotation, a few minutes each).
@@ -231,17 +233,20 @@ and applies nine local patches to the framework and its payload SDK:
    as a second witness (the framework's optional-symbol lookup found nothing on firmware 13.60).
 7. **Client name**: every request names the app, `PatchRadar/<version>` (the version in
    `app/app.json`), instead of the framework's default name.
-8. **HTTP/2** (v2): requests use HTTP/2 when the server offers it (ALPN over TLS), else HTTP/1.1,
+8. **HTTP/2** (v3): requests use HTTP/2 when the server offers it (ALPN over TLS), else HTTP/1.1,
    and HTTP/1.1 outright with a libcurl that has no HTTP/2; the console build links the libcurl
    and libnghttp2 built above instead of the framework's libcurl, which has no HTTP/2. The
    framework's image loading and ranged fetches share the same transport setup, so they negotiate
-   HTTP/2 too; downloads to disk stay on HTTP/1.1.
-9. **Firmware 14.x**: the payload SDK's start-up code (`crt1.o`) is built again from the SDK's own
-   source at the pinned release, with the kernel addresses of firmware 14.00 to 14.42 from its later
-   source. Without them the file-access helper ends at once on 14.x.
+   HTTP/2 too; downloads to disk stay on HTTP/1.1. libcurl is also told not to wait for unfinished
+   name lookups when the app closes.
+9. **Dependency pins**: ps5-homebrew-ui at commit `c47ef8ec011123c0e44a86d844a4f0a5f3073d5a` (UI
+   1.8.0) and the ps5-opengl SDK 1.0.5, instead of the older ones the framework pins at addresses
+   that are gone.
+
+Firmware 14.00 to 14.42 needs no patch any more: the payload SDK the framework pins knows it.
 
 `build.sh` refuses to build when any patch is missing. The setup script is safe to run again.
-Patches 2 to 8 are recognised by marker comments that keep the project's earlier name
+Patches 2 to 9 are recognised by marker comments that keep the project's earlier name
 (`updates-helper: ...`), so checkouts patched before the rename are not patched twice.
 
 The development helpers `scripts/deploy.sh` and `scripts/console-read.sh` talk to the console
