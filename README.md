@@ -63,8 +63,9 @@ See [DISCLAIMER.md](DISCLAIMER.md) for the full position.
   homebrew titles from `/data/homebrew`. Patch Radar provides no jailbreak, exploit or other
   circumvention tool.
 - A network connection on the console.
-- Tested on a PS5 Pro with firmware 13.60, and by a user on 14.42. The other versions from 14.00 on
-  are supported too, but not tested on a console. Versions after 14.42 are not supported yet.
+- Tested on a PS5 Pro with firmware 13.60; version 01.000.007 also by a user on 14.42. The other
+  versions from 14.00 on are supported too, but not tested on a console. Versions after 14.42 are not
+  supported yet.
 
 ## Install
 

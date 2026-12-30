@@ -1,5 +1,17 @@
 # Changelog
 
+## 01.000.008
+
+- Security update of the network libraries: curl 8.24.0 and nghttp2 1.72.0. The curl in earlier
+  versions has known vulnerabilities, one of them in the kind of request the app uses to ask for
+  official versions.
+- Newer framework, controller and graphics libraries (PS5 React, ps5-homebrew-ui 1.8.0, ps5-opengl
+  1.0.5). Buttons held while a system menu over the app closes now count only after they are
+  released.
+- Support for firmware 14.00 to 14.42 now comes with the updated payload SDK instead of a patch of
+  this project. This version is tested on 13.60 only: if it cannot read your installed games on
+  14.x, please say so in issue #2.
+
 ## 01.000.007
 
 - Firmware 14.00 to 14.42 works: the helper that gets the app its file access ended at once on
